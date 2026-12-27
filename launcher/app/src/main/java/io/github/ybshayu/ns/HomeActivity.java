@@ -1315,9 +1315,21 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
     }
 
     private void updateClock() {
-        Calendar c = Calendar.getInstance();
-        String hhmm = pad(c.get(Calendar.HOUR_OF_DAY)) + ":" + pad(c.get(Calendar.MINUTE));
-        home.updateClock(hhmm, dateOnlyOf(c), weekOf(c));
+        long wallMs = System.currentTimeMillis();
+        if (hub.weather() != null) hub.weather().onClockTick(wallMs);
+        displayClock(hub.clock.displayTime(wallMs, SystemClock.elapsedRealtime()));
+    }
+
+    private void displayClock(long timeMs) {
+        String hhmm = "--:--";
+        if (timeMs == 0L) {
+            home.updateClock(hhmm, "正在校时", "");
+        } else {
+            Calendar c = Calendar.getInstance();
+            c.setTimeInMillis(timeMs);
+            hhmm = pad(c.get(Calendar.HOUR_OF_DAY)) + ":" + pad(c.get(Calendar.MINUTE));
+            home.updateClock(hhmm, dateOnlyOf(c), weekOf(c));
+        }
         for (Page p : pages) {
             if (p != null) p.setClock(hhmm);
         }

@@ -56,9 +56,9 @@ public class NavPanels extends FrameLayout {
         clockBox.addView(timeText);
         LinearLayout clockSub = Ui.row(c);
         clockSub.setGravity(Gravity.CENTER_VERTICAL);
-        weekdayText = Ui.shadowText(c, "周一", TS_CLOCK_SUB, Palette.TX, false);
+        weekdayText = Ui.shadowText(c, "", TS_CLOCK_SUB, Palette.TX, false);
         clockSub.addView(weekdayText);
-        dateText = Ui.shadowText(c, "1月1日", TS_CLOCK_SUB, Palette.TX, false);
+        dateText = Ui.shadowText(c, "正在校时", TS_CLOCK_SUB, Palette.TX, false);
         clockSub.addView(dateText, Ui.lpm(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 0, (int) (18 * S), 0, 0, 0));
         clockBox.addView(clockSub, Ui.lpm(LinearLayout.LayoutParams.WRAP_CONTENT,

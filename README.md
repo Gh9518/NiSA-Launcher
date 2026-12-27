@@ -100,7 +100,7 @@ python tools/demo_broadcast.py 全要素    # 中文场景名直接可用
 | **飞行日志** | 可开关，写 /sdcard/nisalog/，14 天自动清理，U 盘可读 |
 | **防误触** | 应用卡内滑动选应用不翻页；滑到尽头继续同向滑才翻页——两个动作不打架 |
 
-动态壁纸使用和验证见 [动态壁纸说明](docs/dynamic-wallpaper.md)。当前公开源码对应 v1.0.5，版本历史见 [CHANGELOG](CHANGELOG.md)。
+动态壁纸使用和验证见 [动态壁纸说明](docs/dynamic-wallpaper.md)。当前公开源码对应 v1.0.6，版本历史见 [CHANGELOG](CHANGELOG.md)。
 
 ## 构建
 

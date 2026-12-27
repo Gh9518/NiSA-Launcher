@@ -294,7 +294,8 @@ public final class DataHub {
         public int tempMax = Integer.MIN_VALUE, tempMin = Integer.MIN_VALUE;
         public String windDir = "", windPower = "";
         public String reportTime = "";    // 接口给的数据时间
-        public long updatedMs;            // 本地取到的时刻（开机计时）
+        // 按开机计时折算的获取时刻。上次开机保存的缓存可以早于本次开机（负数）。
+        public long updatedMs = Long.MIN_VALUE;
         public long fetchedAtMs;          // 本地取到的时刻（墙钟，跨重启判过期）
         public boolean loading;
         public String failMsg = "";
@@ -307,14 +308,26 @@ public final class DataHub {
             return text != null && text.length() > 0 && temp != Integer.MIN_VALUE;
         }
 
+        public String unavailableHint() {
+            if (loading) return "天气获取中…";
+            if (WeatherProvider.WAIT_CLOCK.equals(failMsg)) return failMsg;
+            if (WeatherProvider.WAIT_POSITION.equals(failMsg)) return "等待定位 · 点此重试";
+            if (WeatherProvider.NO_NETWORK.equals(failMsg)) return "等待联网 · 点此重试";
+            return "暂无天气 · 点此重试";
+        }
+
         /** 还值得显示（数据没过期）。 */
         public boolean usable() {
+            return usableAt(System.currentTimeMillis(), SystemClock.elapsedRealtime());
+        }
+
+        boolean usableAt(long now, long elapsedMs) {
             if (!ok()) return false;
-            long now = System.currentTimeMillis();
-            // 跨重启数据在恢复时校验。开机尚未校时，只信本次实际取到的数据。
-            if (now < 1600000000000L || fetchedAtMs < 1600000000000L) {
-                long elapsed = SystemClock.elapsedRealtime() - updatedMs;
-                return updatedMs > 0 && elapsed >= 0 && elapsed < WeatherProvider.STALE_MS;
+            // 系统日期回跳时，只沿用本进程已经核实过有效期的快照。
+            if (!CarClock.isValid(now) || !CarClock.isValid(fetchedAtMs)) {
+                if (updatedMs == Long.MIN_VALUE) return false;
+                long elapsed = elapsedMs - updatedMs;
+                return elapsed >= 0 && elapsed < WeatherProvider.STALE_MS;
             }
             return now >= fetchedAtMs && now - fetchedAtMs < WeatherProvider.STALE_MS;
         }
@@ -377,7 +390,7 @@ public final class DataHub {
      * v1.9.30：高德 10001 里的车辆经纬度（CAR_LATITUDE/CAR_LONGITUDE）。
      *
      * <p>天气跟随城市优先用它：高德自己就在用这个位置，与高德的城市查询使用同一坐标系。
-     * 只存快照，不触发 UI 刷新；由 WeatherProvider 轮询。
+     * 保存快照。天气正在等待定位时，新位置可触发一次检查。
      */
     public static final class CarPos {
         public double lat = Double.NaN, lon = Double.NaN;
@@ -409,6 +422,7 @@ public final class DataHub {
     private int curSource = 4;
     public final Car car = new Car();
     public final Conn conn = new Conn();
+    public final CarClock clock = new CarClock();
     public final Weather weather = new Weather();
 
     // ---------------------------------------------------------------- listeners
@@ -1954,6 +1968,7 @@ public final class DataHub {
             carPos.lon = lon;
             carPos.updatedMs = SystemClock.elapsedRealtime();
         }
+        if (weatherProvider != null) weatherProvider.onPositionAvailable();
     }
 
     public void updateCruiseRoad(String name) {

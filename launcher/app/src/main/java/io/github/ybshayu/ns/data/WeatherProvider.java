@@ -78,6 +78,10 @@ public class WeatherProvider {
     private static final long AMAP_CITY_FRESH_MS = 5 * 60 * 1000L;
     private static final long MOVE_INTERVAL_MS = 5 * 60 * 1000L;
     private static final int MOVE_METERS = 5000;
+    private static final long POSITION_RECHECK_MS = 5000L;
+    static final String WAIT_CLOCK = "等待车机校时";
+    static final String WAIT_POSITION = "等待定位，可手动选城市";
+    static final String NO_NETWORK = "当前没有网络";
 
     private final DataHub hub;
     private final Handler main;
@@ -86,11 +90,33 @@ public class WeatherProvider {
     private BroadcastReceiver netWatcher;
     private ExecutorService bg;
     private boolean started;
+    private boolean clockReady;
+    private volatile boolean waitingForPosition;
+    private long nextPositionCheckMs;
     // 主线程调度。切换城市或停止服务后，正在等待网络的旧请求只能丢弃。
     private volatile int generation;
     private long nextFetchMs;
     private long nextMoveCheckMs;
     private Position lastPosition;
+
+    // GPS 和高德都可能连续通知。只在等位置时检查，并合并短时间内的重复通知。
+    private final Runnable positionRetry = new Runnable() {
+        @Override public void run() {
+            if (!waitingForPosition || !started) return;
+            main.removeCallbacks(this);
+            long now = SystemClock.elapsedRealtime();
+            if (now < nextPositionCheckMs) {
+                main.postDelayed(this, nextPositionCheckMs - now);
+                return;
+            }
+            nextPositionCheckMs = now + POSITION_RECHECK_MS;
+            checkWeather();
+        }
+    };
+
+    void onPositionAvailable() {
+        if (waitingForPosition) main.post(positionRetry);
+    }
 
     private final Runnable poll = new Runnable() {
         public void run() {
@@ -112,14 +138,21 @@ public class WeatherProvider {
         if (ctx == null) return;
         started = true;
         bg = Executors.newSingleThreadExecutor();
-        restoreSelection();
+        restoreSelection(System.currentTimeMillis());
         netWatcher = new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent i) {
-                if (!isInitialStickyBroadcast()) checkWeather();
+                if (!started || isInitialStickyBroadcast()) return;
+                if (Intent.ACTION_TIME_CHANGED.equals(i.getAction()) && !hub.weather.loading
+                        && !hub.weather.usable()) {
+                    restoreSelection(System.currentTimeMillis());
+                }
+                checkWeather();
             }
         };
         try {
-            ctx.registerReceiver(netWatcher, new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
+            IntentFilter filter = new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
+            filter.addAction(Intent.ACTION_TIME_CHANGED);
+            ctx.registerReceiver(netWatcher, filter);
         } catch (RuntimeException ignored) {
             // 未提供联网广播的设备仍走定时检查。
         }
@@ -131,6 +164,8 @@ public class WeatherProvider {
         started = false;
         generation++;
         hub.weather.loading = false;
+        waitingForPosition = false;
+        main.removeCallbacks(positionRetry);
         main.removeCallbacks(poll);
         bg.shutdownNow();
         hub.notifyWeatherPublic();
@@ -151,8 +186,9 @@ public class WeatherProvider {
 
     public void setManualCity(int adcode, String name) {
         prefs.setWeatherManual(adcode, name == null ? "" : name);
-        restoreSelection();
-        if (started) fetch(null, null);
+        hub.weather.clear();
+        restoreSelection(System.currentTimeMillis());
+        if (started && clockReady) fetch(null, null);
     }
 
     public String manualCityName() {
@@ -163,22 +199,50 @@ public class WeatherProvider {
         return prefs.getWeatherManualAdcode();
     }
 
-    private void restoreSelection() {
+    private void restoreSelection(long wallMs) {
         generation++;
         lastPosition = null;
         nextFetchMs = 0L;
+        waitingForPosition = false;
+        nextPositionCheckMs = 0L;
+        main.removeCallbacks(positionRetry);
+        clockReady = CarClock.isValid(wallMs);
+        if (!clockReady) {
+            // 短暂休眠后可能再次出现初始日期。已有天气按经过时长继续过期。
+            hub.weather.loading = false;
+            hub.weather.cached = hub.weather.usableAt(wallMs, SystemClock.elapsedRealtime());
+            hub.weather.failMsg = WAIT_CLOCK;
+            hub.logPublic("WEA", WAIT_CLOCK + "，暂缓检查缓存");
+            hub.notifyWeatherPublic();
+            return;
+        }
         hub.weather.clear();
-        restoreCache();
+        restoreCache(wallMs);
         // 自动模式每次启动都核对城市，即使上一次查天气才过去几分钟。
         if (manualCityAdcode() > 0 && hub.weather.usable()) {
-            long age = System.currentTimeMillis() - hub.weather.fetchedAtMs;
+            long age = wallMs - hub.weather.fetchedAtMs;
             nextFetchMs = SystemClock.elapsedRealtime() + Math.max(0L, FRESH_MS - age);
         }
         hub.notifyWeatherPublic();
     }
 
+    /** 部分车机校时没有系统广播，复用桌面每秒刷新的时钟。 */
+    public void onClockTick(long wallMs) {
+        if (!started || clockReady == CarClock.isValid(wallMs)) return;
+        checkWeather(wallMs);
+    }
+
     private void checkWeather() {
-        if (!started || hub.weather.loading || !hasNetwork()) return;
+        checkWeather(System.currentTimeMillis());
+    }
+
+    private void checkWeather(long wallMs) {
+        if (!started) return;
+        if (clockReady != CarClock.isValid(wallMs)) {
+            restoreSelection(wallMs);
+            if (clockReady) hub.logPublic("WEA", "系统校时完成，已重新核对天气缓存");
+        }
+        if (!clockReady || hub.weather.loading) return;
         long now = SystemClock.elapsedRealtime();
         if (now >= nextFetchMs) {
             fetch(null, null);
@@ -199,9 +263,14 @@ public class WeatherProvider {
 
     /** previous 非空时只检查是否移动了 5 公里，定位和网络都在后台进行。 */
     private void fetch(final Position previous, final Done done) {
+        if (!clockReady) {
+            if (done != null) done.onDone(false, WAIT_CLOCK);
+            return;
+        }
         final int request = generation;
         final int manual = manualCityAdcode();
         final String name = manualCityName();
+        waitingForPosition = false;
         hub.weather.loading = true;
         bg.execute(new Runnable() {
             @Override public void run() {
@@ -210,7 +279,7 @@ public class WeatherProvider {
                 DataHub.Weather result = new DataHub.Weather();
                 try {
                     if (!hasNetwork()) {
-                        result.failMsg = "当前没有网络";
+                        result.failMsg = NO_NETWORK;
                     } else if (manual > 0) {
                         download(result, name, new int[]{manual}, "manual", request);
                     } else {
@@ -218,7 +287,7 @@ public class WeatherProvider {
                         if (previous != null && (position == null || !position.movedFrom(previous))) {
                             result = null;
                         } else if (position == null) {
-                            result.failMsg = "等待定位，可手动选城市";
+                            result.failMsg = WAIT_POSITION;
                         } else if (generation == request) {
                             hub.logPublic("WEA", "定位源=" + position.source + " 年龄=" + position.ageMs + "ms");
                             JSONObject re = regeo(position.lon, position.lat);
@@ -276,16 +345,17 @@ public class WeatherProvider {
         String msg;
         if (ok) {
             hub.weather.copyFrom(result);
-            persistCache(result, manual);
+            if (CarClock.isValid(result.fetchedAtMs)) persistCache(result, manual);
             lastPosition = position;
             nextFetchMs = now + FRESH_MS;
             nextMoveCheckMs = now + MOVE_INTERVAL_MS;
             msg = "天气已更新：" + result.city + " " + result.temp + "° " + result.text;
             hub.logPublic("WEA", msg + " 来源=" + result.source + " adcode=" + result.adcode);
         } else {
-            // 无定位时下轮只读本机位置。反查或取天气失败时等待 3 分钟再重试。
+            // 缺少定位、网络时等相应事件。接口错误仍按 3 分钟退避。
             lastPosition = null;
-            nextFetchMs = !manual && position == null ? 0L : now + RETRY_MS;
+            waitingForPosition = WAIT_POSITION.equals(result.failMsg);
+            nextFetchMs = waitingForPosition || NO_NETWORK.equals(result.failMsg) ? 0L : now + RETRY_MS;
             DataHub.Weather w = hub.weather;
             w.cached = w.usable();
             w.failMsg = result.failMsg;
@@ -335,6 +405,10 @@ public class WeatherProvider {
     }
 
     Location lastKnown(String provider) {
+        if (LocationManager.GPS_PROVIDER.equals(provider)) {
+            Location recent = Heading.recentGpsFix();
+            if (recent != null) return recent;
+        }
         LocationManager lm = (LocationManager) ctx.getSystemService(Context.LOCATION_SERVICE);
         return lm == null ? null : lm.getLastKnownLocation(provider);
     }
@@ -385,7 +459,7 @@ public class WeatherProvider {
         }
         long stamp = fix.getTime();
         long now = System.currentTimeMillis();
-        if (stamp <= 0 || now < 1600000000000L || stamp > now) return -1L;
+        if (stamp <= 0 || !CarClock.isValid(now) || stamp > now) return -1L;
         return now - stamp;
     }
 
@@ -566,7 +640,7 @@ public class WeatherProvider {
         }
     }
 
-    private void restoreCache() {
+    private void restoreCache(long now) {
         int manual = manualCityAdcode();
         String json = prefs.getWeatherCache(manual > 0);
         if (json == null || json.isEmpty()) return;
@@ -579,8 +653,7 @@ public class WeatherProvider {
             w.text = o.optString("text", "");
             w.temp = o.optInt("temp", Integer.MIN_VALUE);
             w.fetchedAtMs = o.optLong("at", 0L);
-            long now = System.currentTimeMillis();
-            if (!w.ok() || w.city.isEmpty() || w.fetchedAtMs < 1600000000000L
+            if (!w.ok() || w.city.isEmpty() || !CarClock.isValid(w.fetchedAtMs)
                     || w.fetchedAtMs > now || now - w.fetchedAtMs >= STALE_MS) {
                 hub.logPublic("WEA", "跳过过期或无效天气缓存");
                 return;
@@ -605,6 +678,7 @@ public class WeatherProvider {
             w.windDir = o.optString("wind", "");
             w.windPower = o.optString("power", "");
             w.reportTime = o.optString("rt", "");
+            w.updatedMs = SystemClock.elapsedRealtime() - (now - w.fetchedAtMs);
             w.cached = true;
             hub.weather.copyFrom(w);
             hub.logPublic("WEA", "恢复缓存 来源=" + w.source + " adcode=" + w.adcode);
