@@ -20,6 +20,9 @@ import io.github.ybshayu.ns.binder.UsbMusicClient;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * Central data bus. Receivers and Binder callbacks write snapshots here and
@@ -238,6 +241,19 @@ public final class DataHub {
         public long presetIndex = -1;   // FM: 预设位序
         /** >=0 表示有真实进度（USB），-1 表示沿用蓝牙那套「playedMs + 流逝时间」估算。 */
         public long realPosMs = -1;
+
+        /* ---- USB 本地歌词（v1.0.7）：只挂在 usbSlot 上，蓝牙继续用 lyricLine ---- */
+        public LyricDocument lyricDoc;
+        /** 当前高亮行；-1 表示还没到第一句或没有歌词。 */
+        public int lyricIndex = -1;
+        /** 用户调整量，正数 = 歌词提前显示。 */
+        public int lyricOffsetMs;
+        public boolean lyricLoading;
+        public boolean lyricManual;
+        public String lyricStatus = "";
+        public String lyricPath = "";
+        /** 文档/索引/状态变化时递增，UI 用来避免无谓重建。 */
+        public long lyricRevision;
 
         public boolean hasData() {
             return title.length() > 0 || lyricLine.length() > 0;
@@ -465,6 +481,7 @@ public final class DataHub {
     private DataHub(Context c) {
         ctx = c.getApplicationContext();
         prefs = new Prefs(ctx);
+        lyricRepository = new LyricRepository(ctx, prefs);
         naviVolumeBridge = new NaviVolumeBridge(ctx, prefs.getNaviVoiceVolumeFollow());
     }
 
@@ -476,6 +493,7 @@ public final class DataHub {
     public void start() {
         if (started) return;
         started = true;
+        ensureLyricExecutor();
         VehicleProvider.AppCtx.set(ctx);
 
         naviReceiver = new ANaviReceiver(this);
@@ -603,6 +621,13 @@ public final class DataHub {
     private RadioClient radioClient;
     private UsbMusicClient usbClient;
     private SourceClient sourceClient;
+    private LyricRepository lyricRepository;
+    private ExecutorService lyricExecutor;
+    private int usbLyricToken;
+    private String usbLyricKey = "";
+    private long usbLyricAttemptAt;
+    /** 仅手机验收的假 USB 数据用，防止没有 binder 时被 arbitrate 清掉。 */
+    private boolean debugUsbMode;
     /** FM 没有"是否在播"的可靠查询，用本地 toggle 记一个。 */
     private boolean radioPlaying = true;
     /** 音源仲裁周期。1 秒一次，和 refresh 同频。 */
@@ -774,14 +799,23 @@ public final class DataHub {
                 usbSlot.durationMs = usbClient.durationMs();
                 usbSlot.realPosMs = usbClient.positionMs();
                 usbSlot.playing = usbClient.isPlaying();
-            } else if (usbSlot.title.length() > 0) {
-                usbSlot.title = "";
-                usbSlot.artist = "";
-                usbSlot.album = "";
-                usbSlot.durationMs = 0;
-                usbSlot.realPosMs = -1;
-                usbSlot.playing = false;
+                syncUsbLyricState(nowMs);
+            } else {
+                if (usbSlot.title.length() > 0) {
+                    usbSlot.title = "";
+                    usbSlot.artist = "";
+                    usbSlot.album = "";
+                    usbSlot.durationMs = 0;
+                    usbSlot.realPosMs = -1;
+                    usbSlot.playing = false;
+                }
+                if (usbSlot.lyricDoc != null || usbSlot.lyricLoading
+                        || usbLyricKey.length() > 0) {
+                    clearUsbLyricState();
+                }
             }
+        } else if (!debugUsbMode && (usbSlot.lyricDoc != null || usbSlot.lyricLoading)) {
+            clearUsbLyricState();
         }
 
         if (sourceClient == null) return;
@@ -807,6 +841,228 @@ public final class DataHub {
         fl().log("SRC", "音源 -> " + SourceClient.name(src)
                 + (before != now ? "（视图已切换）" : ""));
         if (before != now) notifyMusic();
+    }
+
+    /* ==================================================================
+     * v1.0.7：USB 本地歌词
+     *
+     * 歌词索引/解析都在单线程后台执行；主线程只接结果并更新 usbSlot。
+     * 每秒只重算一次当前行（在 arbitrate 里），行变化才 notifyMusic；
+     * HomeActivity 的音乐回调走轻量刷新，不触发导航/车辆/天气全量刷新。
+     * ================================================================== */
+
+    private synchronized void ensureLyricExecutor() {
+        if (lyricExecutor != null && !lyricExecutor.isShutdown()) return;
+        lyricExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "nisa-lyrics");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+    }
+
+    private void syncUsbLyricState(long nowMs) {
+        String key = LyricRepository.trackKey(usbSlot.title, usbSlot.artist, usbSlot.album);
+        if (!key.equals(usbLyricKey)) {
+            usbLyricKey = key;
+            resetUsbLyricFields();
+            usbSlot.lyricOffsetMs = prefs.getUsbLyricOffset(key);
+            usbSlot.lyricLoading = true;
+            usbSlot.lyricStatus = "正在匹配歌词…";
+            usbSlot.lyricRevision++;
+            usbLyricAttemptAt = nowMs;
+            fl().log("LYRIC", "USB 切歌 → " + usbSlot.title
+                    + (usbSlot.artist.length() > 0 ? " · " + usbSlot.artist : ""));
+            startUsbLyricLoad(key, usbSlot.title, usbSlot.artist,
+                    usbSlot.album, usbSlot.durationMs);
+            notifyMusic();
+            return;
+        }
+        if (usbSlot.lyricDoc == null && !usbSlot.lyricLoading
+                && nowMs - usbLyricAttemptAt > 15000L) {
+            usbLyricAttemptAt = nowMs;
+            usbSlot.lyricLoading = true;
+            usbSlot.lyricStatus = "正在匹配歌词…";
+            usbSlot.lyricRevision++;
+            startUsbLyricLoad(key, usbSlot.title, usbSlot.artist,
+                    usbSlot.album, usbSlot.durationMs);
+            notifyMusic();
+        }
+        updateUsbLyricIndex();
+    }
+
+    private void resetUsbLyricFields() {
+        usbSlot.lyricDoc = null;
+        usbSlot.lyricIndex = -1;
+        usbSlot.lyricLoading = false;
+        usbSlot.lyricManual = false;
+        usbSlot.lyricStatus = "";
+        usbSlot.lyricPath = "";
+    }
+
+    private void clearUsbLyricState() {
+        usbLyricToken++;
+        usbLyricKey = "";
+        resetUsbLyricFields();
+        usbSlot.lyricOffsetMs = 0;
+        usbSlot.lyricRevision++;
+        notifyMusic();
+    }
+
+    private void startUsbLyricLoad(final String key, final String title,
+                                   final String artist, final String album,
+                                   final long durationMs) {
+        final int token = ++usbLyricToken;
+        ensureLyricExecutor();
+        final ExecutorService executor = lyricExecutor;
+        if (executor == null) return;
+        executor.execute(new Runnable() {
+            public void run() {
+                final LyricRepository.Result result =
+                        lyricRepository.load(key, title, artist, album, durationMs);
+                main.post(new Runnable() {
+                    public void run() {
+                        if (!started || token != usbLyricToken
+                                || !key.equals(usbLyricKey)) return;
+                        usbSlot.lyricDoc = result.document;
+                        usbSlot.lyricPath = result.path;
+                        usbSlot.lyricManual = result.manual;
+                        usbSlot.lyricStatus = result.status;
+                        usbSlot.lyricLoading = false;
+                        usbSlot.lyricRevision++;
+                        updateUsbLyricIndex();
+                        fl().log("LYRIC", "USB 歌词结果: " + result.status
+                                + (result.path.length() > 0 ? " · " + result.path : ""));
+                        notifyMusic();
+                    }
+                });
+            }
+        });
+    }
+
+    private void updateUsbLyricIndex() {
+        int old = usbSlot.lyricIndex;
+        int next = -1;
+        if (usbSlot.lyricDoc != null) {
+            long pos = usbSlot.realPosMs >= 0 ? usbSlot.realPosMs : 0;
+            next = usbSlot.lyricDoc.indexAt(pos, usbSlot.lyricOffsetMs);
+        }
+        if (old != next) {
+            usbSlot.lyricIndex = next;
+            usbSlot.lyricRevision++;
+            if (started && now == usbSlot) notifyMusic();
+        }
+    }
+
+    /** 当前行文本：蓝牙仍是原有单行，USB 取已同步的当前句。 */
+    public String currentLyricLine() {
+        Music m = now;
+        if (m == null) return "";
+        if (m.source == SourceClient.SRC_USB_MUSIC) {
+            if (m.lyricDoc != null && m.lyricIndex >= 0) {
+                return m.lyricDoc.textAt(m.lyricIndex);
+            }
+            return "";
+        }
+        return m.lyricLine == null ? "" : m.lyricLine;
+    }
+
+    public boolean hasUsbLyrics() {
+        return usbSlot.lyricDoc != null && usbSlot.lyricDoc.hasLines();
+    }
+
+    public String usbLyricStatusText() {
+        if (usbSlot.title == null || usbSlot.title.length() == 0) {
+            return "播放 USB 音乐后自动匹配同名 .lrc";
+        }
+        if (usbSlot.lyricLoading) return "正在匹配歌词…";
+        if (usbSlot.lyricDoc != null && usbSlot.lyricDoc.hasLines()) {
+            String name = baseName(usbSlot.lyricPath);
+            String s = (usbSlot.lyricManual ? "手动：" : "已匹配：")
+                    + (name.length() > 0 ? name : "歌词");
+            if (usbSlot.lyricOffsetMs != 0) {
+                s += " · 偏移 " + formatOffset(usbSlot.lyricOffsetMs);
+            }
+            return s;
+        }
+        String status = usbSlot.lyricStatus == null ? "" : usbSlot.lyricStatus;
+        return (status.length() > 0 ? status : "未找到歌词") + " · 点此选择 .lrc";
+    }
+
+    public boolean adjustUsbLyricOffset(int deltaMs) {
+        if (usbLyricKey.length() == 0 || usbSlot.title.length() == 0) return false;
+        int next = Math.max(-10000, Math.min(10000,
+                usbSlot.lyricOffsetMs + deltaMs));
+        usbSlot.lyricOffsetMs = next;
+        prefs.setUsbLyricOffset(usbLyricKey, next);
+        updateUsbLyricIndex();
+        usbSlot.lyricRevision++;
+        notifyMusic();
+        return true;
+    }
+
+    public boolean bindManualUsbLyric(String path) {
+        if (usbLyricKey.length() == 0 || usbSlot.title.length() == 0) return false;
+        prefs.setUsbLyricManual(usbLyricKey, path);
+        usbSlot.lyricLoading = true;
+        usbSlot.lyricStatus = "正在读取手动歌词…";
+        usbSlot.lyricRevision++;
+        startUsbLyricLoad(usbLyricKey, usbSlot.title, usbSlot.artist,
+                usbSlot.album, usbSlot.durationMs);
+        notifyMusic();
+        return true;
+    }
+
+    public boolean clearManualUsbLyric() {
+        if (usbLyricKey.length() == 0 || usbSlot.title.length() == 0) return false;
+        prefs.clearUsbLyricManual(usbLyricKey);
+        usbSlot.lyricLoading = true;
+        usbSlot.lyricStatus = "正在重新匹配歌词…";
+        usbSlot.lyricRevision++;
+        startUsbLyricLoad(usbLyricKey, usbSlot.title, usbSlot.artist,
+                usbSlot.album, usbSlot.durationMs);
+        notifyMusic();
+        return true;
+    }
+
+    public interface LyricListCallback {
+        void onList(java.util.ArrayList<String> paths);
+    }
+
+    public void listUsbLyrics(final LyricListCallback callback) {
+        ensureLyricExecutor();
+        final ExecutorService executor = lyricExecutor;
+        if (executor == null) {
+            if (callback != null) callback.onList(new java.util.ArrayList<String>());
+            return;
+        }
+        final String title = usbSlot.title;
+        final String artist = usbSlot.artist;
+        executor.execute(new Runnable() {
+            public void run() {
+                final java.util.ArrayList<String> paths =
+                        lyricRepository.listLyrics(title, artist);
+                main.post(new Runnable() {
+                    public void run() {
+                        if (callback != null) callback.onList(paths);
+                    }
+                });
+            }
+        });
+    }
+
+    private static String baseName(String path) {
+        if (path == null) return "";
+        int slash = path.lastIndexOf('/');
+        return slash >= 0 ? path.substring(slash + 1) : path;
+    }
+
+    public static String formatOffset(int offsetMs) {
+        int abs = Math.abs(offsetMs);
+        String sign = offsetMs > 0 ? "+" : offsetMs < 0 ? "-" : "";
+        if (abs % 1000 == 0) return sign + (abs / 1000) + "s";
+        return String.format(java.util.Locale.US, "%s%.1fs", sign, abs / 1000f);
     }
 
     /** 收音机回调落槽。频率变化是低频事件，可以 notify。 */
@@ -912,6 +1168,9 @@ public final class DataHub {
         if (curSource == SourceClient.SRC_RADIO) return;
         if (curSource == SourceClient.SRC_USB_MUSIC) {
             if (usbClient != null) usbClient.seek(posMs);
+            usbSlot.realPosMs = posMs;
+            updateUsbLyricIndex();
+            notifyMusic();
             return;
         }
         updateProgress(posMs, music.durationMs);
@@ -939,6 +1198,7 @@ public final class DataHub {
             now = radioSlot;
             curSource = SourceClient.SRC_RADIO;
         } else if (src == SourceClient.SRC_USB_MUSIC) {
+            debugUsbMode = true;
             usbSlot.source = SourceClient.SRC_USB_MUSIC;
             usbSlot.title = "苦行僧 (Live)";
             usbSlot.artist = "GAI";
@@ -948,6 +1208,7 @@ public final class DataHub {
             usbSlot.playing = true;
             now = usbSlot;
             curSource = SourceClient.SRC_USB_MUSIC;
+            beginDebugUsbLyricLoad();
         } else if (src == 3) {
             /* 假蓝牙：往蓝牙槽塞一组数据，用来和 FM / USB 对比三种布局。
              * 只会被 --ei fakeSource 3 触发，且不写 Prefs。 */
@@ -968,6 +1229,58 @@ public final class DataHub {
             curSource = SourceClient.SRC_BT_MUSIC;
         }
         notifyMusic();
+    }
+
+    /** 验收用：注入一条假 USB 曲目并立即走真实 LRC 匹配流程。 */
+    public void debugSetUsbTrack(String title, String artist, String album,
+                                 long durationMs, long posMs, boolean playing) {
+        debugUsbMode = true;
+        usbSlot.source = SourceClient.SRC_USB_MUSIC;
+        usbSlot.title = title == null ? "" : title;
+        usbSlot.artist = artist == null ? "" : artist;
+        usbSlot.album = album == null ? "" : album;
+        usbSlot.durationMs = durationMs;
+        usbSlot.realPosMs = posMs;
+        usbSlot.playing = playing;
+        now = usbSlot;
+        curSource = SourceClient.SRC_USB_MUSIC;
+        beginDebugUsbLyricLoad();
+        notifyMusic();
+    }
+
+    public void debugSetUsbProgress(long posMs) {
+        usbSlot.realPosMs = posMs;
+        updateUsbLyricIndex();
+        notifyMusic();
+    }
+
+    public void debugSetUsbPlaying(boolean playing) {
+        usbSlot.playing = playing;
+        notifyMusic();
+    }
+
+    public void debugUnplugUsb() {
+        debugUsbMode = false;
+        usbSlot.title = "";
+        usbSlot.artist = "";
+        usbSlot.album = "";
+        usbSlot.durationMs = 0;
+        usbSlot.realPosMs = -1;
+        usbSlot.playing = false;
+        clearUsbLyricState();
+    }
+
+    private void beginDebugUsbLyricLoad() {
+        String key = LyricRepository.trackKey(usbSlot.title, usbSlot.artist, usbSlot.album);
+        usbLyricKey = key;
+        resetUsbLyricFields();
+        usbSlot.lyricOffsetMs = prefs.getUsbLyricOffset(key);
+        usbSlot.lyricLoading = true;
+        usbSlot.lyricStatus = "正在匹配歌词…";
+        usbSlot.lyricRevision++;
+        usbLyricAttemptAt = SystemClock.elapsedRealtime();
+        startUsbLyricLoad(key, usbSlot.title, usbSlot.artist,
+                usbSlot.album, usbSlot.durationMs);
     }
 
     /* ------------------------------------------------------------------
@@ -1321,6 +1634,15 @@ public final class DataHub {
         main.removeCallbacks(healthTick);
         main.removeCallbacks(navigationTick);
         main.removeCallbacks(dayNightRetry);
+        usbLyricToken++;
+        if (lyricExecutor != null) {
+            lyricExecutor.shutdownNow();
+            lyricExecutor = null;
+        }
+        resetUsbLyricFields();
+        usbSlot.lyricOffsetMs = 0;
+        usbLyricKey = "";
+        debugUsbMode = false;
         /* v2.8.0：注销多音源回调，否则服务端会一直往死掉的 stub 推 */
         main.removeCallbacks(arbTick);
         if (radioClient != null) {

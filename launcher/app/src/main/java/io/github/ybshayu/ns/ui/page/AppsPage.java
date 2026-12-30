@@ -46,7 +46,12 @@ public class AppsPage extends Page implements AppRepo.Listener {
         void onFavChanged();
     }
 
-    private static final int COLS = 6;
+    private int columns = 6;
+    private final Runnable resizeGrid = new Runnable() {
+        public void run() {
+            buildGrid();
+        }
+    };
 
     private final LinearLayout grid;
     private final AppRepo repo;
@@ -268,9 +273,9 @@ public class AppsPage extends Page implements AppRepo.Listener {
             return;
         }
 
-        for (int i = 0; i < shown.size(); i += COLS) {
+        for (int i = 0; i < shown.size(); i += columns) {
             LinearLayout row = Ui.row(c);
-            for (int j = 0; j < COLS; j++) {
+            for (int j = 0; j < columns; j++) {
                 int idx = i + j;
                 if (idx < shown.size()) {
                     row.addView(item(c, shown.get(idx)),
@@ -282,6 +287,16 @@ public class AppsPage extends Page implements AppRepo.Listener {
             grid.addView(row, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
                     0, 0, i == 0 ? 0 : 14, 0, 0));
         }
+    }
+
+    @Override
+    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        int nextColumns = Math.max(3, Math.min(12, (width - 60) / 184));
+        if (columns == nextColumns) return;
+        columns = nextColumns;
+        removeCallbacks(resizeGrid);
+        post(resizeGrid);
     }
 
     private View item(Context c, final AppRepo.Entry e) {

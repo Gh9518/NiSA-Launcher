@@ -82,6 +82,16 @@ public final class MinimSkin {
         return night() ? 0x2E4DA3FF : 0x242F7AE5;
     }
 
+    /** 实心强调色主按钮上的反色图标：昼间白，夜间深蓝黑。 */
+    public static int onAccent() {
+        return night() ? 0xFF10243D : 0xFFFFFFFF;
+    }
+
+    /** 中央播放键按下时的外圈淡色反馈。 */
+    public static int primaryPressHalo() {
+        return night() ? 0x404DA3FF : 0x382F7AE5;
+    }
+
     /* ---------- 玻璃层（顶部卡 / cj 条 / 快捷按钮） ---------- */
 
     /**

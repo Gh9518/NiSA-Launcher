@@ -1,6 +1,10 @@
 package io.github.ybshayu.ns.ui.minim;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -11,6 +15,7 @@ import android.widget.TextView;
 
 import io.github.ybshayu.ns.R;
 import io.github.ybshayu.ns.data.DataHub;
+import io.github.ybshayu.ns.ui.LyricScrollView;
 import io.github.ybshayu.ns.ui.Palette;
 import io.github.ybshayu.ns.ui.Ui;
 import io.github.ybshayu.ns.ui.Vec;
@@ -22,10 +27,10 @@ import io.github.ybshayu.ns.ui.Vec;
  * <pre>
  * 卡面      theme_minim_item_music_bg / _drak
  * 默认封面  theme_minim_item_music_default_music（347×347，白天白 / 夜间深）
- * 控件      theme_minim_item_music_prev / play / pause / next（白天深色 #333 / 夜间白）
+ * 控件      中央实心圆形播放/暂停主键 + 两侧无常态底框的大图标切歌键
  * 布局      内边距 26/18/18/18；封面 88 圆角 + 曲名 19 / 歌手 14 / 音源芯片 10
  *           进度 5px → 时间 10px → 歌词 15px（常驻，蓝牙歌词可到即显示）
- *           控制行贴底：上一曲 44 / 播放 54 / 下一曲 44
+ *           控制行贴底：三个等宽不重叠触控区；展开态保持紧凑居中
  * </pre>
  */
 public class MinimMusicCard extends RoundedCard {
@@ -46,6 +51,8 @@ public class MinimMusicCard extends RoundedCard {
     private final TextView dur;
     private final TextView lyric;
     private final ScrollView lyricScroll;
+    private final FrameLayout lyricArea;
+    private final LyricScrollView usbLyric;
     /** 歌词基准字号；长内容会自动缩小到 16px，再长则由 ScrollView 滚动完整查看。 */
     private static final float LYRIC_PX = 34f;
     private float lyricBase = LYRIC_PX;
@@ -54,11 +61,10 @@ public class MinimMusicCard extends RoundedCard {
      * 重设播放图标，是极简页每秒无谓布局的主要来源。 */
     /** v2.8.0：上次高亮过的音源，-2 表示还没初始化过（任何真实值都会触发首次重绘）。 */
     private int lastSrc = -2;
-    private boolean lastPlaying;
     private int lastProgW = -1;
-    private final ImageView playIco;
-    private final FrameLayout prevIco;
-    private final FrameLayout nextIco;
+    private final FrameLayout controlDock;
+    private final LinearLayout controls;
+    private final TransportButton prevBtn, playBtn, nextBtn;
 
     private Listener listener;
     private boolean expanded;
@@ -139,46 +145,47 @@ public class MinimMusicCard extends RoundedCard {
         lyricScroll.setFillViewport(true);
         lyricScroll.addView(lyric, new FrameLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        col.addView(lyricScroll, Ui.lpm(LayoutParams.MATCH_PARENT, 0, 1f, 0, 12, 0, 8));
+        lyricArea = Ui.frame(c);
+        lyricArea.addView(lyricScroll, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        usbLyric = new LyricScrollView(c, MinimSkin.lyric(), MinimSkin.tx2(), LYRIC_PX);
+        usbLyric.setVisibility(GONE);
+        lyricArea.addView(usbLyric, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        col.addView(lyricArea, Ui.lpm(LayoutParams.MATCH_PARENT, 0, 1f, 0, 12, 0, 8));
 
-        /* ---- 控制行（贴底） ---- */
-        LinearLayout ctl = Ui.row(c);
-        ctl.setGravity(Gravity.CENTER);
-        prevIco = ctlBtn(c, io.github.ybshayu.ns.ui.IconPaths.PREV, 0);
-        ctl.addView(prevIco, Ui.lp(44, 44));
-        FrameLayout play = Ui.frame(c);
-        playIco = new ImageView(c);
-        playIco.setImageBitmap(Vec.minim(io.github.ybshayu.ns.ui.IconPaths.PLAY,
-                26, 0xFF323232, 0xFFFFFFFF));
-        playIco.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        play.addView(playIco, Ui.flGravity(26, 26, Gravity.CENTER));
-        play.setOnClickListener(new OnClickListener() {
+        /* ---- 控制区：中央实心圆主键 + 两侧无常态底框图标，三等分触控 ---- */
+        controlDock = Ui.frame(c);
+        controls = Ui.row(c);
+        controls.setGravity(Gravity.CENTER);
+        prevBtn = new TransportButton(c, TransportButton.PREV);
+        prevBtn.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                if (listener != null) listener.onPrev();
+            }
+        });
+
+        playBtn = new TransportButton(c, TransportButton.PLAY);
+        playBtn.setOnClickListener(new OnClickListener() {
             public void onClick(View v) {
                 if (listener != null) listener.onToggle();
             }
         });
-        ctl.addView(play, Ui.lpm(54, 54, 0, 18, 0, 18, 0));
-        nextIco = ctlBtn(c, io.github.ybshayu.ns.ui.IconPaths.NEXT, 1);
-        ctl.addView(nextIco, Ui.lp(44, 44));
-        col.addView(ctl, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 0, 0, 4));
-    }
 
-    /** 圆底按钮 + 内置图标。 */
-    private FrameLayout ctlBtn(Context c, String path, final int which) {
-        FrameLayout b = Ui.frame(c);
-        b.setBackground(Ui.oval(MinimSkin.chipFill(false), MinimSkin.chipBrd(false)));
-        ImageView ico = new ImageView(c);
-        ico.setImageBitmap(Vec.minim(path, 22, 0xFF323232, 0xFFFFFFFF));
-        ico.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        b.addView(ico, Ui.flGravity(22, 22, Gravity.CENTER));
-        b.setOnClickListener(new OnClickListener() {
+        nextBtn = new TransportButton(c, TransportButton.NEXT);
+        nextBtn.setOnClickListener(new OnClickListener() {
             public void onClick(View v) {
-                if (listener == null) return;
-                if (which == 0) listener.onPrev();
-                else listener.onNext();
+                if (listener != null) listener.onNext();
             }
         });
-        return b;
+
+        controls.addView(prevBtn, Ui.lp(0, LayoutParams.MATCH_PARENT, 1f));
+        controls.addView(playBtn, Ui.lp(0, LayoutParams.MATCH_PARENT, 1f));
+        controls.addView(nextBtn, Ui.lp(0, LayoutParams.MATCH_PARENT, 1f));
+        controlDock.addView(controls, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER));
+        col.addView(controlDock, Ui.lp(LayoutParams.MATCH_PARENT, 70));
+        applyControlLayout();
     }
 
     public void setListener(Listener l) {
@@ -194,8 +201,31 @@ public class MinimMusicCard extends RoundedCard {
         artist.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 14 * sc);
         lyricBase = LYRIC_PX * sc;
         lyric.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, lyricBase);
+        usbLyric.setTextSize(LYRIC_PX * sc);
+        applyControlLayout();
         fitLyric();
         requestLayout();
+    }
+
+    private void applyControlLayout() {
+        int height = expanded ? 88 : 70;
+        LinearLayout.LayoutParams dockLp =
+                (LinearLayout.LayoutParams) controlDock.getLayoutParams();
+        if (dockLp.height != height) {
+            dockLp.height = height;
+            controlDock.setLayoutParams(dockLp);
+        }
+        FrameLayout.LayoutParams groupLp =
+                (FrameLayout.LayoutParams) controls.getLayoutParams();
+        int groupWidth = expanded ? 480 : LayoutParams.MATCH_PARENT;
+        if (groupLp.width != groupWidth || groupLp.gravity != Gravity.CENTER) {
+            groupLp.width = groupWidth;
+            groupLp.gravity = Gravity.CENTER;
+            controls.setLayoutParams(groupLp);
+        }
+        prevBtn.setExpanded(expanded);
+        playBtn.setExpanded(expanded);
+        nextBtn.setExpanded(expanded);
     }
 
     /** 每秒由 HomeScreen.updateMusic 驱动。 */
@@ -249,27 +279,46 @@ public class MinimMusicCard extends RoundedCard {
             }
         }
 
-        /* 歌词常驻：有词显示词；暂停加前缀；没词给状态说明。
-         * v1.9.23：只在内容变化时重排字号（每秒刷新不重复测量）。 */
-        String ly = m.lyricLine == null ? "" : m.lyricLine;
-        String ltxt;
-        if (!live) ltxt = src == 1 ? "收音机 · 未在播放"
-                : src == 2 ? "USB · 未在播放" : "蓝牙音乐 · 未连接";
-        else if (ly.length() > 0) ltxt = m.playing ? ly : "已暂停 · " + ly;
-        else ltxt = m.playing ? "正在播放" : "已暂停";
-        if (!ltxt.equals(lastLyricText)) {
-            lastLyricText = ltxt;
-            lyric.setText(ltxt);
-            fitLyric();
+        boolean showUsbLyric = src == 2 && m.lyricDoc != null && m.lyricDoc.hasLines();
+        if (showUsbLyric) {
+            if (lyricScroll.getVisibility() != GONE) lyricScroll.setVisibility(GONE);
+            if (usbLyric.getVisibility() != VISIBLE) usbLyric.setVisibility(VISIBLE);
+            int idx = m.lyricIndex;
+            if (idx < 0) {
+                idx = m.lyricDoc.indexAt(m.realPosMs >= 0 ? m.realPosMs : 0,
+                        m.lyricOffsetMs);
+            }
+            usbLyric.setDocument(m.lyricDoc, idx);
+            lastLyricText = null;
+        } else {
+            if (usbLyric.getVisibility() != GONE) usbLyric.setVisibility(GONE);
+            usbLyric.setDocument(null, -1);
+            if (lyricScroll.getVisibility() != VISIBLE) lyricScroll.setVisibility(VISIBLE);
+            /* 歌词常驻：有词显示词；暂停加前缀；没词给状态说明。
+             * v1.9.23：只在内容变化时重排字号（每秒刷新不重复测量）。 */
+            String ly = m.lyricLine == null ? "" : m.lyricLine;
+            String ltxt;
+            if (!live) ltxt = src == 1 ? "收音机 · 未在播放"
+                    : src == 2 ? "USB · 未在播放" : "蓝牙音乐 · 未连接";
+            else if (ly.length() > 0) ltxt = m.playing ? ly : "已暂停 · " + ly;
+            else if (src == 2) {
+                if (m.lyricLoading) ltxt = "正在匹配歌词…";
+                else if (m.lyricStatus != null && m.lyricStatus.startsWith("未")) {
+                    ltxt = "USB · 未找到歌词";
+                } else {
+                    ltxt = m.playing ? "正在播放" : "已暂停";
+                }
+            } else {
+                ltxt = m.playing ? "正在播放" : "已暂停";
+            }
+            if (!ltxt.equals(lastLyricText)) {
+                lastLyricText = ltxt;
+                lyric.setText(ltxt);
+                fitLyric();
+            }
         }
 
-        if (m.playing != lastPlaying) {
-            lastPlaying = m.playing;
-            playIco.setImageBitmap(Vec.minim(
-                    m.playing ? io.github.ybshayu.ns.ui.IconPaths.PAUSE
-                              : io.github.ybshayu.ns.ui.IconPaths.PLAY,
-                    26, 0xFF323232, 0xFFFFFFFF));
-        }
+        playBtn.setPlaying(m.playing);
     }
 
     private static String fmt(int s) {
@@ -309,5 +358,144 @@ public class MinimMusicCard extends RoundedCard {
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         fitLyric();
+    }
+
+    /**
+     * 自绘的媒体运输键。中央键是实心圆形主按钮，两侧只在按下时出现淡色圆底；
+     * 整个等宽区域都可点击。图形直接按设计像素绘制，不经过位图缩放，老车机上
+     * 也能保持清晰，并让主次尺寸真正生效。
+     */
+    private static final class TransportButton extends View {
+        static final int PREV = 0, PLAY = 1, NEXT = 2;
+
+        private final int mode;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path triangle = new Path();
+        private final RectF bar = new RectF();
+        private boolean playing;
+        private boolean expanded;
+
+        TransportButton(Context c, int mode) {
+            super(c);
+            this.mode = mode;
+            setClickable(true);
+            setFocusable(true);
+            setContentDescription(mode == PREV ? "上一曲" : mode == NEXT ? "下一曲" : "播放");
+        }
+
+        void setPlaying(boolean value) {
+            if (playing == value) return;
+            playing = value;
+            if (mode == PLAY) setContentDescription(playing ? "暂停" : "播放");
+            invalidate();
+        }
+
+        void setExpanded(boolean value) {
+            if (expanded == value) return;
+            expanded = value;
+            invalidate();
+        }
+
+        @Override
+        protected void drawableStateChanged() {
+            super.drawableStateChanged();
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            if (mode == PLAY) drawPlayButton(canvas, w / 2f, h / 2f);
+            else drawSkipButton(canvas, w / 2f, h / 2f);
+        }
+
+        private void drawPlayButton(Canvas canvas, float cx, float cy) {
+            float diameter = expanded ? 72f : 56f;
+            float radius = diameter / 2f;
+            if (isPressed()) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(MinimSkin.primaryPressHalo());
+                canvas.drawCircle(cx, cy, radius + 6.5f, paint);
+            }
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(MinimSkin.acc());
+            canvas.drawCircle(cx, cy, radius, paint);
+            paint.setColor(MinimSkin.onAccent());
+
+            if (playing) {
+                float barW = diameter * 0.12f;
+                float barH = diameter * 0.40f;
+                float gap = diameter * 0.14f;
+                float left = cx - (barW * 2f + gap) / 2f;
+                float top = cy - barH / 2f;
+                float corner = barW / 2f;
+                paint.setStyle(Paint.Style.FILL);
+                bar.set(left, top, left + barW, top + barH);
+                canvas.drawRoundRect(bar, corner, corner, paint);
+                bar.set(left + barW + gap, top, left + barW * 2f + gap, top + barH);
+                canvas.drawRoundRect(bar, corner, corner, paint);
+            } else {
+                float triH = diameter * 0.39f;
+                float triW = triH * 0.86f;
+                float left = cx - triW * 0.46f;
+                paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                paint.setStrokeWidth(diameter * 0.024f);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setStrokeJoin(Paint.Join.ROUND);
+                triangle.reset();
+                triangle.moveTo(left, cy - triH / 2f);
+                triangle.lineTo(left + triW, cy);
+                triangle.lineTo(left, cy + triH / 2f);
+                triangle.close();
+                canvas.drawPath(triangle, paint);
+            }
+        }
+
+        private void drawSkipButton(Canvas canvas, float cx, float cy) {
+            float glyphH = expanded ? 34f : 25f;
+            float barW = glyphH * 0.19f;
+            float gap = glyphH * 0.16f;
+            float triW = glyphH * 0.68f;
+            float totalW = barW + gap + triW;
+            float left = cx - totalW / 2f;
+            float top = cy - glyphH / 2f;
+            float bottom = cy + glyphH / 2f;
+
+            if (isPressed()) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(MinimSkin.accBg());
+                canvas.drawCircle(cx, cy, glyphH * 0.94f, paint);
+            }
+
+            paint.setColor(isPressed() ? MinimSkin.acc() : MinimSkin.tx2());
+            paint.setStyle(Paint.Style.FILL);
+            float corner = barW * 0.28f;
+            if (mode == PREV) {
+                bar.set(left, top, left + barW, bottom);
+            } else {
+                bar.set(left + totalW - barW, top, left + totalW, bottom);
+            }
+            canvas.drawRoundRect(bar, corner, corner, paint);
+
+            paint.setStyle(Paint.Style.FILL_AND_STROKE);
+            paint.setStrokeWidth(expanded ? 1.8f : 1.4f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            triangle.reset();
+            if (mode == PREV) {
+                triangle.moveTo(left + barW + gap + triW, top);
+                triangle.lineTo(left + barW + gap + triW, bottom);
+                triangle.lineTo(left + barW + gap, cy);
+            } else {
+                triangle.moveTo(left, top);
+                triangle.lineTo(left, bottom);
+                triangle.lineTo(left + triW, cy);
+            }
+            triangle.close();
+            canvas.drawPath(triangle, paint);
+        }
     }
 }

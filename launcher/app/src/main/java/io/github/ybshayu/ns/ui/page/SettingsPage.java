@@ -42,6 +42,8 @@ public class SettingsPage extends Page {
         void onNaviVoiceVolumeChanged(boolean enabled);
         /** v1.0.2 第 6 项：主页锁定开关变了，Activity 立即生效。 */
         void onHomeLockChanged();
+        void onDisplaySizeChanged();
+        void onOpenUsbLyrics();
         void onColorsChanged();
         void onWeatherCity(int adcode, String name);
         void onWeatherRefresh();
@@ -52,6 +54,8 @@ public class SettingsPage extends Page {
     private final View[] switches = new View[5];
     /** v1.0.2 第 6 项：「锁定当前主页」行的副文字（实时显示当前主页样式）。 */
     private TextView lockDesc;
+    private final TextView[] displayOptions = new TextView[3];
+    private TextView usbLyricDesc;
 
     /* ---------- 色板（index 0 = 默认，用 v5 原色） ---------- */
     private static final int[] SWATCHES = {
@@ -149,6 +153,8 @@ public class SettingsPage extends Page {
         /* v1.0.2 第 6 项：锁定当前主页。开启后左右滑动不再切换主页；
          * 副文字实时显示当前主页样式，用户仍可从设置里的入口主动更换。 */
         c1.addView(lockRow(c), Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        c1.addView(displaySizeRow(c), Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        c1.addView(usbLyricRow(c), Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         c1.addView(link(c, "场景助手", "上车欢迎 · 下班回家…", 1));
         c1.addView(link(c, "壁纸", "昼夜双槽 · U 盘导入", 2));
         c1.addView(weatherRow(c));
@@ -1086,6 +1092,80 @@ public class SettingsPage extends Page {
         }
     }
 
+    private View displaySizeRow(Context context) {
+        LinearLayout column = Ui.col(context);
+        column.setPadding(2, 12, 2, 12);
+        column.addView(Ui.text(context, "显示大小", 16, Palette.TX, true));
+        LinearLayout options = Ui.row(context);
+        String[] labels = {"小", "标准", "大"};
+        for (int index = 0; index < labels.length; index++) {
+            final int selected = index;
+            TextView option = Ui.text(context, labels[index], 15, Palette.TX, true);
+            option.setGravity(Gravity.CENTER);
+            option.setOnClickListener(new OnClickListener() {
+                public void onClick(View view) {
+                    if (prefs == null) return;
+                    prefs.setDisplaySize(selected);
+                    refreshDisplaySize();
+                    if (listener != null) listener.onDisplaySizeChanged();
+                }
+            });
+            displayOptions[index] = option;
+            options.addView(option, Ui.lpm(0, 44, 1f, index == 0 ? 0 : 8, 0, 0, 0));
+        }
+        column.addView(options, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
+                0, 0, 10, 0, 0));
+        return column;
+    }
+
+    private void refreshDisplaySize() {
+        int selected = prefs == null ? 1 : prefs.getDisplaySize();
+        for (int index = 0; index < displayOptions.length; index++) {
+            displayOptions[index].setBackground(Ui.glass(10f,
+                    index == selected ? 0x332E6BF0 : 0x18FFFFFF,
+                    index == selected ? Palette.ACC : Palette.CARD_BD));
+            displayOptions[index].setSelected(index == selected);
+        }
+    }
+
+    private View usbLyricRow(Context context) {
+        LinearLayout r = Ui.row(context);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(2, 11, 2, 11);
+        r.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                if (listener != null) listener.onOpenUsbLyrics();
+            }
+        });
+        LinearLayout texts = Ui.col(context);
+        texts.addView(Ui.text(context, "USB 歌词", 14, Palette.TX, false));
+        usbLyricDesc = Ui.text(context, "播放 USB 音乐后自动匹配同名 .lrc", 11, Palette.TX, false);
+        usbLyricDesc.setAlpha(0.4f);
+        usbLyricDesc.setSingleLine(true);
+        usbLyricDesc.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(usbLyricDesc, Ui.lpm(LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 0));
+        r.addView(texts, Ui.lp(0, LayoutParams.WRAP_CONTENT, 1f));
+        TextView arrow = Ui.text(context, "›", 18, Palette.TX, false);
+        arrow.setAlpha(0.35f);
+        r.addView(arrow);
+
+        FrameLayout box = Ui.frame(context);
+        box.addView(r, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        View line = new View(context);
+        line.setBackgroundColor(0x12FFFFFF);
+        box.addView(line, Ui.flpm(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM, 0, 0, 0, 0));
+        return box;
+    }
+
+    public void setUsbLyricState(String s) {
+        if (usbLyricDesc != null && s != null
+                && !s.equals(usbLyricDesc.getText().toString())) {
+            usbLyricDesc.setText(s);
+        }
+    }
+
     public void setListener(Listener l) {
         listener = l;
     }
@@ -1097,6 +1177,7 @@ public class SettingsPage extends Page {
         setToggleState(switches[2], p.getNavInfoOn(1));
         setToggleState(switches[3], p.getHomeLock());
         setToggleState(switches[4], p.getNaviVoiceVolumeFollow());
+        refreshDisplaySize();
         refreshSwatches();
         refreshCityChips();
     }

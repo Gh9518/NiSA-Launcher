@@ -109,6 +109,7 @@ public class MinimAppCard extends RoundedCard implements AppRepo.Listener {
         timeBlock.setGravity(Gravity.CENTER);
         clock = Ui.text(c, "--:--", 96, MinimSkin.tx(), true);
         clock.setIncludeFontPadding(false);
+        clock.setSingleLine(true);
         clock.setGravity(Gravity.CENTER);   // v1.9.27：该 View 是整行宽，必须自己居中
         timeBlock.addView(clock);
         date = Ui.text(c, "", 28, MinimSkin.tx(), true);
@@ -125,7 +126,7 @@ public class MinimAppCard extends RoundedCard implements AppRepo.Listener {
         dateRow.addView(location, Ui.lpm(LayoutParams.WRAP_CONTENT,
                 LayoutParams.WRAP_CONTENT, 0, 10, 0, 0, 0));
         timeBlock.addView(dateRow, Ui.lp(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
-        info.addView(timeBlock, Ui.lp(LayoutParams.MATCH_PARENT, 0, 1.1f));
+        info.addView(timeBlock, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         /* 天气块：图标+温度+天气（居中一行），风向/更新时间（左右顶边） */
         LinearLayout weatherBlock = Ui.col(c);
@@ -167,9 +168,9 @@ public class MinimAppCard extends RoundedCard implements AppRepo.Listener {
         mrow.addView(update);
         weatherBlock.addView(mrow, Ui.lpm(LayoutParams.MATCH_PARENT,
                 LayoutParams.WRAP_CONTENT, 0, 0, 6, 0, 0));
-        info.addView(weatherBlock, Ui.lp(LayoutParams.MATCH_PARENT, 0, 1f));
+        info.addView(weatherBlock, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
-        col.addView(info, Ui.lpm(LayoutParams.MATCH_PARENT, 0, 1f, 0, 0, 0, 0));
+        col.addView(info, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         col.addView(Ui.divider(c, LayoutParams.MATCH_PARENT, 1, MinimSkin.divider()),
                 Ui.lpm(LayoutParams.MATCH_PARENT, 1, 0, 0, 10, 0, 10));
@@ -386,7 +387,7 @@ public class MinimAppCard extends RoundedCard implements AppRepo.Listener {
             grid.setColumnCount(cols);
             grid.setRowCount(rows);
             for (int i = p * per; i < Math.min(apps.size(), (p + 1) * per); i++) {
-                View tile = tile(c, apps.get(i), tileW);
+                View tile = tile(c, apps.get(i), tileW, rowH);
                 GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
                 lp.width = tileW;
                 lp.height = rowH;
@@ -422,7 +423,7 @@ public class MinimAppCard extends RoundedCard implements AppRepo.Listener {
         }
     }
 
-    private View tile(Context c, final AppRepo.Entry e, int tileW) {
+    private View tile(Context c, final AppRepo.Entry e, int tileW, int tileH) {
         LinearLayout box = Ui.col(c);
         box.setGravity(Gravity.CENTER);
         box.setPadding(4, 8, 4, 8);
@@ -432,6 +433,8 @@ public class MinimAppCard extends RoundedCard implements AppRepo.Listener {
             }
         });
         FrameLayout iconWrap = Ui.frame(c);
+        int iconSize = Math.max(16, Math.min((int) (50 * sc), tileH - 40));
+        int imageSize = Math.min(44, iconSize);
         // 原型 .apTile .ico 的底就是 var(--topbg)（与顶部卡同一种玻璃底，昼夜各自明显）
         iconWrap.setBackground(Ui.glass(13f, MinimSkin.iconFill(), MinimSkin.panelBrd()));
         Drawable sys = repo.iconOf(e);
@@ -439,16 +442,16 @@ public class MinimAppCard extends RoundedCard implements AppRepo.Listener {
             ImageView iv = new ImageView(c);
             iv.setImageDrawable(sys);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            iconWrap.addView(iv, Ui.flGravity(44, 44, Gravity.CENTER));
+            iconWrap.addView(iv, Ui.flGravity(imageSize, imageSize, Gravity.CENTER));
         } else {
             /* v1.9.30：加载中的占位图用应用名首字，比通用线条图标更容易辨认。 */
             TextView ph = Ui.text(c,
                     e.label != null && e.label.length() > 0 ? e.label.substring(0, 1) : "?",
                     22, MinimSkin.tx2(), true);
             ph.setGravity(Gravity.CENTER);
-            iconWrap.addView(ph, Ui.flGravity(44, 44, Gravity.CENTER));
+            iconWrap.addView(ph, Ui.flGravity(imageSize, imageSize, Gravity.CENTER));
         }
-        box.addView(iconWrap, Ui.lp((int) (50 * sc), (int) (50 * sc)));
+        box.addView(iconWrap, Ui.lp(iconSize, iconSize));
         TextView t = Ui.text(c, e.label, (int) (11 * sc), MinimSkin.tx2(), false);
         t.setSingleLine(true);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);

@@ -295,6 +295,18 @@ public class MinimNavCard extends RoundedCard {
         return (int) (base * sc + 0.5f);
     }
 
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int availableWidth = Math.max(1, MeasureSpec.getSize(widthMeasureSpec) - s(48));
+        int arrowSize = Math.min(s(108), Math.round(availableWidth * 108f / 340f));
+        if (arrow.getLayoutParams().width != arrowSize) uiSize(arrow, arrowSize, arrowSize);
+        float distanceSize = Math.min(s(40), availableWidth * 40f / 340f);
+        if (dist.getTextSize() != distanceSize) {
+            dist.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, distanceSize);
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+    }
+
     /** 展开时整体放大 1.22（对齐原型 .cbody scale；数值近似）。 */
     public void setExpanded(boolean exp) {
         if (expanded == exp) return;

@@ -77,6 +77,10 @@ public class StatusBar extends FrameLayout {
     private final ArrayList<IconView> icons = new ArrayList<IconView>();
     private final ArrayList<View> separators = new ArrayList<View>();
     private final LinearLayout togglesPill;
+    private final LinearLayout leftGroup;
+    private final LinearLayout clockGroup;
+    private boolean clockVisible = true;
+    private boolean compactClock;
 
     private Listener listener;
     private boolean lightMode;
@@ -98,6 +102,7 @@ public class StatusBar extends FrameLayout {
          * 所以看着"小"；② 左留白 44→46、图标间距 14→17
          * （中心距 54 设计 = 81 实屏）。 */
         LinearLayout left = Ui.row(c);
+        leftGroup = left;
         left.setGravity(Gravity.CENTER_VERTICAL);
 
         final String[] paths = {IconPaths.HOUSE_FILL, IconPaths.GRID_FILL,
@@ -182,6 +187,7 @@ public class StatusBar extends FrameLayout {
 
         /* ---- 中：时间 + 日期星期 ---- */
         LinearLayout mid = Ui.row(c);
+        clockGroup = mid;
         mid.setGravity(Gravity.CENTER_VERTICAL);
         clock = addText(c, mid, "--:--", 29, true);
         date = addText(c, mid, "", 19, false);
@@ -421,8 +427,28 @@ public class StatusBar extends FrameLayout {
     /* ---------- 时钟 / 车况 / 状态胶囊 ---------- */
 
     public void setClockVisible(boolean v) {
+        clockVisible = v;
         clock.setVisibility(v ? VISIBLE : GONE);
-        date.setVisibility(v ? VISIBLE : GONE);
+        date.setVisibility(v && !compactClock ? VISIBLE : GONE);
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int width = MeasureSpec.getSize(widthMeasureSpec);
+        boolean compact = width < 1200;
+        if (compactClock != compact) {
+            compactClock = compact;
+            date.setVisibility(clockVisible && !compact ? VISIBLE : GONE);
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        int room = (width - clockGroup.getMeasuredWidth()) / 2 - getPaddingLeft() - 14;
+        int fixedWidth = leftGroup.getMeasuredWidth()
+                - (location.getVisibility() == VISIBLE ? location.getMeasuredWidth() : 0);
+        int maxWidth = Math.max(0, Math.min(180, room - fixedWidth));
+        if (location.getMaxWidth() != maxWidth) {
+            location.setMaxWidth(maxWidth);
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
     }
 
     public void setClock(String hhmm, String dateText) {

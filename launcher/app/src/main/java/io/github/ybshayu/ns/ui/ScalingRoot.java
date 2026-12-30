@@ -6,15 +6,25 @@ import android.widget.FrameLayout;
 
 public class ScalingRoot extends FrameLayout {
 
-    /**
-     * 设计空间按 UI 规范 §1 定为 1280×720。实车 1920×1080 时缩放恰好 1.5×，
-     * 手机上横向铺满、宽度按比例外扩（中间带权重的列吸收多余宽度）。
-     */
     public static final float DESIGN_W = 1280f;
     public static final float DESIGN_H = 720f;
+    private static final float[] DISPLAY_SCALES = {0.9f, 1f, 1.15f};
+    private int displaySize = 1;
+    private float contentScale = 1f;
 
     public ScalingRoot(Context c) {
         super(c);
+    }
+
+    public void setDisplaySize(int size) {
+        int next = size >= 0 && size < DISPLAY_SCALES.length ? size : 1;
+        if (displaySize == next) return;
+        displaySize = next;
+        requestLayout();
+    }
+
+    public float getContentScale() {
+        return contentScale;
     }
 
     @Override
@@ -23,28 +33,20 @@ public class ScalingRoot extends FrameLayout {
         int h = MeasureSpec.getSize(hms);
         View child = getChildCount() > 0 ? getChildAt(0) : null;
         if (child != null) {
-            float scale;
-            int childW;
-            if (w * DESIGN_H >= h * DESIGN_W) {
-                // Screen at least as wide as the 16:9 design: fill edge to
-                // edge - the center column (weight 1) absorbs the extra width.
-                scale = h / DESIGN_H;
-                childW = Math.round(w / scale);
-            } else {
-                // Narrower than the design ratio: fit width, letterbox top/
-                // bottom (the car machine itself is exactly 1920x1080).
-                scale = w / DESIGN_W;
-                childW = (int) DESIGN_W;
-            }
+            float scale = Math.min(w / DESIGN_W, h / DESIGN_H) * DISPLAY_SCALES[displaySize];
+            scale = Math.min(scale, Math.min(w / 1100f, h / 620f));
+            contentScale = scale > 0f ? scale : 1f;
+            int childW = w > 0 ? (int) Math.ceil(w / (double) contentScale) : 0;
+            int childH = h > 0 ? (int) Math.ceil(h / (double) contentScale) : 0;
             child.measure(
                     MeasureSpec.makeMeasureSpec(childW, MeasureSpec.EXACTLY),
-                    MeasureSpec.makeMeasureSpec((int) DESIGN_H, MeasureSpec.EXACTLY));
+                    MeasureSpec.makeMeasureSpec(childH, MeasureSpec.EXACTLY));
             child.setPivotX(0);
             child.setPivotY(0);
-            child.setScaleX(scale);
-            child.setScaleY(scale);
-            child.setTranslationX((w - childW * scale) / 2f);
-            child.setTranslationY((h - DESIGN_H * scale) / 2f);
+            child.setScaleX(contentScale);
+            child.setScaleY(contentScale);
+            child.setTranslationX(0f);
+            child.setTranslationY(0f);
         }
         setMeasuredDimension(w, h);
     }
@@ -53,10 +55,7 @@ public class ScalingRoot extends FrameLayout {
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
         View child = getChildCount() > 0 ? getChildAt(0) : null;
         if (child != null) {
-            // Must match the width chosen in onMeasure, otherwise children
-            // measured against the extended width overflow the layout bounds
-            // and the right column slides off screen.
-            child.layout(0, 0, child.getMeasuredWidth(), (int) DESIGN_H);
+            child.layout(0, 0, child.getMeasuredWidth(), child.getMeasuredHeight());
         }
     }
 }

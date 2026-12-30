@@ -44,6 +44,7 @@ public class AppCard extends FrameLayout implements AppRepo.Listener {
     private final LinearLayout strip;
     /** 应用条的横向滚动容器——v2.9.2 翻页手势让路要用它判定"能不能继续滑"。 */
     private final HorizontalScrollView hs;
+    private final android.graphics.Rect stripBounds = new android.graphics.Rect();
     private final AppRepo repo;
     private final Prefs prefs;
     private int itemWidth = MAX_ITEM_WIDTH;
@@ -112,16 +113,11 @@ public class AppCard extends FrameLayout implements AppRepo.Listener {
      *       （贴边再滑就是想翻页，两个动作不打架）。</li>
      * </ul>
      *
-     * @param rawX 触点绝对坐标（dispatchTouchEvent 里的 ev.getRawX()）
      * @param dir  滑动方向：-1 = 往左滑（内容右移），+1 = 往右滑
      */
-    public boolean canSwipeAppsAt(float rawX, int dir) {
-        android.graphics.Rect r = new android.graphics.Rect();
-        if (!hs.getGlobalVisibleRect(r)) return false;
-        /* 只判横坐标：应用条是全宽条带，触点在哪一行都算（y 不能传 0——
-         * Rect.contains 要求 y 也在界内，条带 top≈765，传 0 永远 false，
-         * 让路就废了，首装实测踩到）。 */
-        if (rawX < r.left || rawX > r.right) return false;
+    public boolean canSwipeAppsAt(float windowX, float windowY, int dir) {
+        if (!hs.getGlobalVisibleRect(stripBounds)
+                || !stripBounds.contains((int) windowX, (int) windowY)) return false;
         if (dir < 0) return hs.canScrollHorizontally(1);   // 还有右边内容可看
         if (dir > 0) return hs.canScrollHorizontally(-1);  // 还有左边内容可看
         return false;

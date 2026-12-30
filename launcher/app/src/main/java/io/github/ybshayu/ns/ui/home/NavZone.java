@@ -13,6 +13,7 @@ import io.github.ybshayu.ns.ui.IconAssets;
 import io.github.ybshayu.ns.ui.IconPaths;
 import io.github.ybshayu.ns.ui.LaneStripView;
 import io.github.ybshayu.ns.ui.Palette;
+import io.github.ybshayu.ns.ui.ScalingRoot;
 import io.github.ybshayu.ns.ui.StrokeTextView;
 import io.github.ybshayu.ns.ui.Ui;
 
@@ -135,7 +136,9 @@ public class NavZone extends FrameLayout {
                 if (listener != null) listener.onOpenNav();
             }
         });
-        addView(nav, Ui.flpm(NAV_W, NAV_H, Gravity.TOP | Gravity.START, NAV_X, NAV_Y, 0, 0));
+        addView(nav, Ui.flpm(LinearLayout.LayoutParams.MATCH_PARENT, NAV_H,
+                Gravity.TOP | Gravity.START, NAV_X, NAV_Y,
+                (int) ScalingRoot.DESIGN_W - NAV_X - NAV_W, 0));
         navStrip = nav;
 
         /* ---- 第二行：电子眼/巡航信息卡（居中 y216，红边圆角卡）---- */

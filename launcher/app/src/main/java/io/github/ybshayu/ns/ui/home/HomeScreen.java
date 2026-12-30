@@ -9,6 +9,8 @@ import android.widget.LinearLayout;
 import io.github.ybshayu.ns.data.AppRepo;
 import io.github.ybshayu.ns.data.Prefs;
 import io.github.ybshayu.ns.data.DataHub;
+import io.github.ybshayu.ns.ui.LyricScrollView;
+import io.github.ybshayu.ns.ui.Palette;
 import io.github.ybshayu.ns.ui.Ui;
 import io.github.ybshayu.ns.ui.minim.MinimHome;
 import io.github.ybshayu.ns.ui.minim.MinimPaperView;
@@ -67,6 +69,9 @@ public class HomeScreen extends FrameLayout {
     private static final int CARDS_BOTTOM = 26;
     /* v2.0.0：三张卡的标题行已删除，卡片高度相应缩掉 24px，不保留标题占位。 */
     private static final int CARDS_HEIGHT = 188;
+    private static final int LYRIC_EXPANSION_GAP = 12;
+    private static final int LYRIC_EXPANSION_LINES = 5;
+    private static final float LYRIC_EXPANSION_TEXT = 28f;
 
     /**
      * v2.2.0：顶栏不再挂在 HomeScreen 里（进内页时整个 HomeScreen 会被 GONE，
@@ -94,6 +99,11 @@ public class HomeScreen extends FrameLayout {
     private final TravelCard travelCard;
     private final MusicCard musicCard;
     private final AppCard appCard;
+    private final LinearLayout cards;
+    private final FrameLayout lyricExpansion;
+    private final LyricScrollView lyricExpansionView;
+    private boolean lyricExpanded;
+    private DataHub latestHub;
     /** v2.3.0：卡片主页的导航/巡航区（与信息页共用 NavZone）。 */
     private final NavZone navZone;
 
@@ -142,7 +152,7 @@ public class HomeScreen extends FrameLayout {
         /* v2.2.0：顶栏由 Activity 挂到 stage 层（全页面常驻），这里不再 addView。 */
 
         /* ---- 页 0：信息页式导航区 + 三张卡（v2.3.0）---- */
-        LinearLayout cards = Ui.row(c);
+        cards = Ui.row(c);
         travelCard = new TravelCard(c);
         musicCard = new MusicCard(c);
         appCard = new AppCard(c, repo, prefs);
@@ -162,6 +172,21 @@ public class HomeScreen extends FrameLayout {
                 Gravity.TOP, 0, 0, 0, 0));
         homeBox.addView(cards, Ui.flpm(LayoutParams.MATCH_PARENT, CARDS_HEIGHT, Gravity.BOTTOM,
                 MARGIN, 0, MARGIN, CARDS_BOTTOM));
+
+        lyricExpansion = Ui.frame(c);
+        lyricExpansion.setVisibility(GONE);
+        lyricExpansionView = new LyricScrollView(c, Palette.LYRIC,
+                Palette.alpha(Palette.TX, 0x88), LYRIC_EXPANSION_TEXT);
+        lyricExpansion.addView(lyricExpansionView,
+                new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT,
+                        LayoutParams.MATCH_PARENT));
+        lyricExpansionView.setTapListener(new OnClickListener() {
+            public void onClick(View v) {
+                collapseLyricExpansion(true);
+            }
+        });
+        homeBox.addView(lyricExpansion, Ui.flpm(0, 0, Gravity.BOTTOM | Gravity.START,
+                0, 0, 0, 0));
         pageHome = homeBox;
 
         /* ---- 页 1：信息页 ---- */
@@ -272,6 +297,10 @@ public class HomeScreen extends FrameLayout {
 
             public void onMusicNext() {
                 l.onMusicNext();
+            }
+
+            public void onToggleLyrics() {
+                toggleLyricExpansion();
             }
         });
         appCard.setListener(new AppCard.Listener() {
@@ -408,10 +437,12 @@ public class HomeScreen extends FrameLayout {
 
     /** 极简音乐卡（Activity 的 refresh 每秒驱动，与 Dock 同源数据）。 */
     public void updateMusic(DataHub hub) {
+        latestHub = hub;
         /* v2.3.0：卡片主页的音乐卡也在这里刷新（Dock 在主页已隐藏）。 */
         if (pageIndex == 0) {
             musicCard.update(hub);
             applyMusicWidth(musicActive(hub));
+            updateLyricExpansionContent(hub);
         } else if (pageIndex == 2) {
             pageMinim.updateMusic(hub);
         }
@@ -467,8 +498,8 @@ public class HomeScreen extends FrameLayout {
      * 翻页手势在 Activity 的 dispatchTouchEvent 里全屏监听，应用条横滑选 app
      * 会被它抢走翻页（用户实测"选 app 变翻页"）——让路判断见 {@link AppCard#canSwipeAppsAt}。
      */
-    public boolean canSwipeAppsAt(float rawX, int dir) {
-        return pageIndex == 0 && appCard.canSwipeAppsAt(rawX, dir);
+    public boolean canSwipeAppsAt(float windowX, float windowY, int dir) {
+        return pageIndex == 0 && appCard.canSwipeAppsAt(windowX, windowY, dir);
     }
 
     /** 页序：0 卡片式（导航区+三卡）/ 1 信息页式 / 2 极简模式。 */
@@ -479,6 +510,7 @@ public class HomeScreen extends FrameLayout {
     /** 切到指定页（0..2）。v1.9.29 起为**即时切换**，不再做交叉淡入淡出。 */
     public void setPage(int index, boolean animate) {
         if (index < 0 || index > 2) index = 0;
+        if (index != 0) collapseLyricExpansion(false);
         boolean changed = index != pageIndex
                 || pageAt(index).getVisibility() != VISIBLE;
 
@@ -515,6 +547,112 @@ public class HomeScreen extends FrameLayout {
     /** 供外部（Dock/手势）调用：三页循环。 */
     public void togglePage() {
         setPage((pageIndex + 1) % 3, true);
+    }
+
+    private boolean usbLyricsReady(DataHub hub) {
+        if (hub == null) return false;
+        DataHub.Music m = hub.now;
+        return m != null && m.source == 2
+                && m.lyricDoc != null && m.lyricDoc.hasLines();
+    }
+
+    private void toggleLyricExpansion() {
+        if (lyricExpanded) collapseLyricExpansion(true);
+        else expandLyricExpansion();
+    }
+
+    private void expandLyricExpansion() {
+        if (!usbLyricsReady(latestHub)) return;
+        lyricExpanded = true;
+        musicCard.setLyricsExpanded(true);
+        musicCard.update(latestHub);
+        lyricExpansion.animate().cancel();
+        updateLyricExpansionContent(latestHub);
+        positionLyricExpansion();
+        lyricExpansion.setVisibility(VISIBLE);
+        lyricExpansion.setAlpha(0f);
+        lyricExpansion.setTranslationY(16f);
+        lyricExpansion.animate().alpha(1f).translationY(0f).setDuration(160).start();
+    }
+
+    private void collapseLyricExpansion(boolean animate) {
+        if (!lyricExpanded && lyricExpansion.getVisibility() != VISIBLE) return;
+        lyricExpanded = false;
+        musicCard.setLyricsExpanded(false);
+        if (latestHub != null) musicCard.update(latestHub);
+        lyricExpansion.animate().cancel();
+        if (!animate || lyricExpansion.getVisibility() != VISIBLE) {
+            lyricExpansion.setVisibility(GONE);
+            lyricExpansion.setAlpha(1f);
+            lyricExpansion.setTranslationY(0f);
+            return;
+        }
+        lyricExpansion.animate().alpha(0f).translationY(14f).setDuration(120)
+                .withEndAction(new Runnable() {
+                    public void run() {
+                        if (!lyricExpanded) {
+                            lyricExpansion.setVisibility(GONE);
+                            lyricExpansion.setAlpha(1f);
+                            lyricExpansion.setTranslationY(0f);
+                        }
+                    }
+                }).start();
+    }
+
+    private void updateLyricExpansionContent(DataHub hub) {
+        if (!lyricExpanded) return;
+        if (!usbLyricsReady(hub)) {
+            collapseLyricExpansion(false);
+            return;
+        }
+        DataHub.Music m = hub.now;
+        int idx = m.lyricIndex;
+        if (idx < 0) {
+            idx = m.lyricDoc.indexAt(m.realPosMs >= 0 ? m.realPosMs : 0,
+                    m.lyricOffsetMs);
+        }
+        lyricExpansionView.setDocument(m.lyricDoc, idx);
+    }
+
+    private void positionLyricExpansion() {
+        if (lyricExpansion == null || musicCard == null || cards == null) return;
+        int width = musicCard.getWidth();
+        if (width <= 0) return;
+        lyricExpansionView.setTextSize(LYRIC_EXPANSION_TEXT);
+        int lineHeight = lyricExpansionView.getLineHeightPx();
+        int height = lineHeight > 0
+                ? lineHeight * LYRIC_EXPANSION_LINES : 170;
+        int left = cards.getLeft() + musicCard.getLeft();
+        int bottom = CARDS_BOTTOM + CARDS_HEIGHT + LYRIC_EXPANSION_GAP;
+        FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) lyricExpansion.getLayoutParams();
+        if (lp == null) {
+            lp = new FrameLayout.LayoutParams(width, height);
+            lyricExpansion.setLayoutParams(lp);
+        }
+        if (lp.width != width || lp.height != height || lp.leftMargin != left
+                || lp.bottomMargin != bottom
+                || lp.gravity != (Gravity.BOTTOM | Gravity.START)) {
+            lp.width = width;
+            lp.height = height;
+            lp.setMargins(left, 0, 0, bottom);
+            lp.gravity = Gravity.BOTTOM | Gravity.START;
+            lyricExpansion.setLayoutParams(lp);
+        }
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed, l, t, r, b);
+        positionLyricExpansion();
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (changedView == this && visibility != VISIBLE && lyricExpanded) {
+            collapseLyricExpansion(false);
+        }
     }
 
     private Listener listener;

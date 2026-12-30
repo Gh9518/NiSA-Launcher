@@ -11,9 +11,12 @@ import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.View.OnClickListener;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import io.github.ybshayu.ns.data.AppRepo;
@@ -28,6 +31,7 @@ import io.github.ybshayu.ns.ui.Palette;
 import io.github.ybshayu.ns.ui.ScalingRoot;
 import io.github.ybshayu.ns.ui.Ui;
 import io.github.ybshayu.ns.ui.WallpaperView;
+import io.github.ybshayu.ns.ui.LyricScrollView;
 import io.github.ybshayu.ns.ui.home.DockBar;
 import io.github.ybshayu.ns.ui.home.StatusBar;
 import io.github.ybshayu.ns.ui.home.HomeScreen;
@@ -76,6 +80,22 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
     private io.github.ybshayu.ns.ui.EdgeFlashView edgeFlash;
     /* v1.0.2 规范第 1 项：卡片主页两侧上滑弹出的四应用快捷面板（挂 stage，toast 之下）。 */
     private io.github.ybshayu.ns.ui.home.QuickPanel quickPanel;
+    /* v1.0.7：USB 歌词全屏浮层与手动选择 LRC 的二级浮层。 */
+    private FrameLayout lyricOverlay;
+    private FrameLayout lyricPickerOverlay;
+    private TextView lyricOverlayTitle;
+    private TextView lyricOverlayStatus;
+    private TextView lyricOverlayOffset;
+    private TextView lyricPickerStatus;
+    private LinearLayout lyricPickerList;
+    private LyricScrollView lyricOverlayView;
+    /* v1.0.7：信息页/内页 Dock 歌词区原地向上展开的多行歌词（无背景，与卡片页一致）。 */
+    private FrameLayout dockLyricExpansion;
+    private LyricScrollView dockLyricExpansionView;
+    private boolean dockLyricExpanded;
+    private static final int DOCK_LYRIC_EXPANSION_GAP = 12;
+    private static final int DOCK_LYRIC_EXPANSION_LINES = 5;
+    private static final float DOCK_LYRIC_EXPANSION_TEXT = 28f;
 
     /* Dock 几何：内页常驻，所以放在 Activity 的 stage 层（页面之上、toast 之下）。
      * 内页底部要给 Dock 让出位置，见 ui/page/Page 的 wrap 内边距。 */
@@ -166,6 +186,13 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
         public void run() {
             refreshPending = false;
             refresh();
+        }
+    };
+    private boolean musicRefreshPending;
+    private final Runnable musicRefreshTask = new Runnable() {
+        public void run() {
+            musicRefreshPending = false;
+            refreshMusicOnly();
         }
     };
 
@@ -397,7 +424,7 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
         });
         hub.addMusicListener(new DataHub.MusicListener() {
             public void onMusic() {
-                requestRefresh();
+                requestMusicRefresh();
             }
         });
         hub.addCarListener(new DataHub.CarListener() {
@@ -521,7 +548,9 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
         hub.setUiMuted(true);
         main.removeCallbacks(tick);
         main.removeCallbacks(refreshTask);
+        main.removeCallbacks(musicRefreshTask);
         refreshPending = false;
+        musicRefreshPending = false;
     }
 
     @Override
@@ -538,6 +567,7 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
 
     private void buildUi() {
         scalingRoot = new ScalingRoot(this);
+        scalingRoot.setDisplaySize(prefs.getDisplaySize());
         setContentView(scalingRoot);
 
         stage = new FrameLayout(this);
@@ -670,6 +700,7 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
 
             public void onPageChanged(int index) {
                 prefs.setHomePage(index);
+                if (index != 1) collapseDockLyricExpansion(false);
                 /* v1.0.2：面板只属于卡片页；主页间切换（顶栏长按等路径）也收起 */
                 if (quickPanel != null && quickPanel.isShowing()) quickPanel.dismiss();
                 /* v2.3.8：Dock 显隐统一走 updateDockVisibility()。
@@ -769,9 +800,146 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
                     refresh();
                 }
             }
+
+            public void onToggleLyrics() {
+                toggleDockLyricExpansion();
+            }
         });
         stage.addView(dock, Ui.flpm(FrameLayout.LayoutParams.MATCH_PARENT, DOCK_HEIGHT,
                 Gravity.BOTTOM, DOCK_MARGIN, 0, DOCK_MARGIN, DOCK_BOTTOM));
+        buildDockLyricExpansion();
+    }
+
+    private void buildDockLyricExpansion() {
+        dockLyricExpansion = Ui.frame(this);
+        dockLyricExpansion.setVisibility(View.GONE);
+        dockLyricExpansionView = new LyricScrollView(this, Palette.LYRIC,
+                Palette.alpha(Palette.TX, 0x88), DOCK_LYRIC_EXPANSION_TEXT);
+        dockLyricExpansion.addView(dockLyricExpansionView,
+                new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT));
+        dockLyricExpansionView.setTapListener(new OnClickListener() {
+            public void onClick(View v) {
+                collapseDockLyricExpansion(true);
+            }
+        });
+        stage.addView(dockLyricExpansion, new FrameLayout.LayoutParams(
+                0, 0, Gravity.BOTTOM | Gravity.START));
+        stage.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int or, int ob) {
+                positionDockLyricExpansion();
+            }
+        });
+        dock.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int or, int ob) {
+                positionDockLyricExpansion();
+            }
+        });
+    }
+
+    private boolean dockUsbLyricsReady() {
+        if (hub == null) return false;
+        DataHub.Music m = hub.now;
+        return m != null && m.source == 2
+                && m.lyricDoc != null && m.lyricDoc.hasLines();
+    }
+
+    private void toggleDockLyricExpansion() {
+        if (dockLyricExpanded) collapseDockLyricExpansion(true);
+        else expandDockLyricExpansion();
+    }
+
+    private void expandDockLyricExpansion() {
+        if (dockLyricExpansion == null || dock == null || dock.getVisibility() != View.VISIBLE
+                || !dockUsbLyricsReady()) {
+            return;
+        }
+        dockLyricExpanded = true;
+        refreshDockLyricDisplay(hub == null ? null : hub.now);
+        dockLyricExpansion.animate().cancel();
+        updateDockLyricExpansionContent();
+        positionDockLyricExpansion();
+        dockLyricExpansion.setVisibility(View.VISIBLE);
+        dockLyricExpansion.setAlpha(0f);
+        dockLyricExpansion.setTranslationY(16f);
+        dockLyricExpansion.animate().alpha(1f).translationY(0f).setDuration(160).start();
+    }
+
+    private void collapseDockLyricExpansion(boolean animate) {
+        if (dockLyricExpansion == null) {
+            dockLyricExpanded = false;
+            return;
+        }
+        if (!dockLyricExpanded && dockLyricExpansion.getVisibility() != View.VISIBLE) return;
+        dockLyricExpanded = false;
+        refreshDockLyricDisplay(hub == null ? null : hub.now);
+        dockLyricExpansion.animate().cancel();
+        if (!animate || dockLyricExpansion.getVisibility() != View.VISIBLE) {
+            dockLyricExpansion.setVisibility(View.GONE);
+            dockLyricExpansion.setAlpha(1f);
+            dockLyricExpansion.setTranslationY(0f);
+            return;
+        }
+        dockLyricExpansion.animate().alpha(0f).translationY(14f).setDuration(120)
+                .withEndAction(new Runnable() {
+                    public void run() {
+                        if (!dockLyricExpanded && dockLyricExpansion != null) {
+                            dockLyricExpansion.setVisibility(View.GONE);
+                            dockLyricExpansion.setAlpha(1f);
+                            dockLyricExpansion.setTranslationY(0f);
+                        }
+                    }
+                }).start();
+    }
+
+    private void updateDockLyricExpansionContent() {
+        if (!dockLyricExpanded || dockLyricExpansionView == null) return;
+        if (!dockUsbLyricsReady()) {
+            collapseDockLyricExpansion(false);
+            return;
+        }
+        DataHub.Music m = hub.now;
+        int idx = m.lyricIndex;
+        if (idx < 0) {
+            idx = m.lyricDoc.indexAt(m.realPosMs >= 0 ? m.realPosMs : 0,
+                    m.lyricOffsetMs);
+        }
+        dockLyricExpansionView.setDocument(m.lyricDoc, idx);
+    }
+
+    private void positionDockLyricExpansion() {
+        if (!dockLyricExpanded || dockLyricExpansion == null || dock == null
+                || stage == null || dockLyricExpansionView == null) {
+            return;
+        }
+        if (stage.getHeight() <= 0 || dock.getHeight() <= 0 || dock.getWidth() <= 0) return;
+        android.graphics.Rect bounds = new android.graphics.Rect();
+        if (!dock.getLyricBounds(bounds)) return;
+        int width = bounds.width();
+        int left = dock.getLeft() + bounds.left;
+        int bottom = stage.getHeight() - dock.getTop() + DOCK_LYRIC_EXPANSION_GAP;
+        dockLyricExpansionView.setTextSize(DOCK_LYRIC_EXPANSION_TEXT);
+        int lineHeight = dockLyricExpansionView.getLineHeightPx();
+        int height = lineHeight > 0
+                ? lineHeight * DOCK_LYRIC_EXPANSION_LINES : 170;
+        FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) dockLyricExpansion.getLayoutParams();
+        if (lp == null) {
+            lp = new FrameLayout.LayoutParams(width, height,
+                    Gravity.BOTTOM | Gravity.START);
+            dockLyricExpansion.setLayoutParams(lp);
+        }
+        if (lp.width != width || lp.height != height || lp.leftMargin != left
+                || lp.bottomMargin != bottom
+                || lp.gravity != (Gravity.BOTTOM | Gravity.START)) {
+            lp.width = width;
+            lp.height = height;
+            lp.setMargins(left, 0, 0, bottom);
+            lp.gravity = Gravity.BOTTOM | Gravity.START;
+            dockLyricExpansion.setLayoutParams(lp);
+        }
     }
 
     private void buildPages() {
@@ -854,6 +1022,14 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
                 refreshHomeLockDesc();
             }
 
+            public void onDisplaySizeChanged() {
+                scalingRoot.setDisplaySize(prefs.getDisplaySize());
+            }
+
+            public void onOpenUsbLyrics() {
+                showLyricOverlay();
+            }
+
             public void onOpenPage(int which) {
                 switch (which) {
                     /* v2.5.7：case 0（方向盘按键页）随方控一起删除。 */
@@ -913,9 +1089,12 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
         boolean onInnerPage = current >= 0;
         boolean infoPage = home != null && home.pageIndex() == 1;
         dock.setVisibility(onInnerPage || infoPage ? View.VISIBLE : View.GONE);
+        if (!onInnerPage && !infoPage) collapseDockLyricExpansion(false);
     }
 
     private void showPage(int index) {
+        closeLyricOverlay();
+        collapseDockLyricExpansion(false);
         current = index;
         hub.logPublic("NAV_UI", index < 0 ? "显示主页" : "主页被内页遮挡，内页=" + index);
         /* 快捷面板只属于首页：进内页/回首页都收起，scrim 不残留挡触摸 */
@@ -1159,6 +1338,21 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
         main.postDelayed(refreshTask, 80);
     }
 
+    /** 音乐/歌词变化只刷新音乐卡、Dock 与歌词浮层，不拖导航/车辆/天气一起重算。 */
+    private void requestMusicRefresh() {
+        if (musicRefreshPending) return;
+        musicRefreshPending = true;
+        main.postDelayed(musicRefreshTask, 60);
+    }
+
+    private void refreshMusicOnly() {
+        if (home == null) return;
+        home.updateMusic(hub);
+        updateDock();
+        updateSettingsLyricState();
+        updateLyricOverlay();
+    }
+
     /**
      * 回家/公司。<b>v2.1.3：按用户要求改为“点一下就拉起高德车机版，
      * 并在高德里自动开始回家/公司导航”。</b>
@@ -1240,6 +1434,8 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
         if (pages[PAGE_SETTINGS] != null && pages[PAGE_SETTINGS].getVisibility() == View.VISIBLE) {
             ((SettingsPage) pages[PAGE_SETTINGS]).setWeatherState(weatherStateText());
         }
+        updateSettingsLyricState();
+        updateLyricOverlay();
 
         /* v1.9.29 性能观测：60 秒一条，只有飞行日志开启时才落盘。 */
         long dt = SystemClock.elapsedRealtime() - t0;
@@ -1290,7 +1486,7 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
             ab.append(m.album);
         }
         dock.setMusic(m.title, ab.toString(), m.playing);
-        dock.setLyric(m.lyricLine);
+        refreshDockLyricDisplay(m);
         /* v2.8.0：FM 没有进度概念 → 传 -1 让 Dock 把进度条整条隐藏。
          * USB 有回调推的真实进度；蓝牙继续用估算（progressSec 内部区分）。 */
         if (m.source == 1) {
@@ -1301,6 +1497,309 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
             dock.setProgress(dur > 0 ? Math.min(1f, pos / (float) dur) : 0f);
         }
         dock.setMusicConnected(m.hasData() || hub.isBtMusicConnected());
+        updateDockLyricExpansionContent();
+    }
+
+    private void refreshDockLyricDisplay(DataHub.Music m) {
+        if (dock == null || m == null) return;
+        boolean usbLyrics = m.source == 2 && m.lyricDoc != null && m.lyricDoc.hasLines();
+        String lyricLine;
+        if (m.source == 2) {
+            int idx = m.lyricIndex;
+            if (idx < 0 && usbLyrics) {
+                idx = m.lyricDoc.indexAt(m.realPosMs >= 0 ? m.realPosMs : 0,
+                        m.lyricOffsetMs);
+            }
+            lyricLine = usbLyrics && idx >= 0 ? m.lyricDoc.textAt(idx) : "";
+        } else {
+            lyricLine = hub.currentLyricLine();
+        }
+        int dur = (int) (m.durationMs / 1000L);
+        String timeLine = fmtMusicTime(m.progressSec()) + " / " + fmtMusicTime(dur);
+        dock.setLyric(lyricLine, timeLine, usbLyrics, dockLyricExpanded && usbLyrics);
+    }
+
+    private static String fmtMusicTime(int sec) {
+        if (sec <= 0) return "--:--";
+        return String.format(java.util.Locale.US, "%02d:%02d", sec / 60, sec % 60);
+    }
+
+    /* ================= v1.0.7：USB 歌词浮层 ================= */
+
+    private void updateSettingsLyricState() {
+        if (pages[PAGE_SETTINGS] instanceof SettingsPage) {
+            ((SettingsPage) pages[PAGE_SETTINGS]).setUsbLyricState(hub.usbLyricStatusText());
+        }
+    }
+
+    private void showLyricOverlay() {
+        collapseDockLyricExpansion(false);
+        if (lyricOverlay == null) buildLyricOverlay();
+        closeLyricPicker();
+        lyricOverlay.setVisibility(View.VISIBLE);
+        lyricOverlay.bringToFront();
+        if (toast != null) toast.bringToFront();
+        updateLyricOverlay();
+    }
+
+    private void closeLyricOverlay() {
+        closeLyricPicker();
+        if (lyricOverlay != null) lyricOverlay.setVisibility(View.GONE);
+    }
+
+    private void buildLyricOverlay() {
+        FrameLayout scrim = Ui.frame(this);
+        scrim.setBackgroundColor(0xF705070A);
+        scrim.setClickable(true);
+        scrim.setPadding(34, 28, 34, 28);
+
+        LinearLayout col = Ui.col(this);
+        scrim.addView(col, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(Ui.text(this, "USB 歌词", 22, Palette.TX, true));
+        head.addView(Ui.spacer(this));
+        TextView close = overlayButton("关闭", new OnClickListener() {
+            public void onClick(View v) {
+                closeLyricOverlay();
+            }
+        });
+        head.addView(close);
+        col.addView(head, Ui.lp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        lyricOverlayTitle = Ui.text(this, "未在播放 USB 音乐", 16, Palette.TX, true);
+        lyricOverlayTitle.setSingleLine(true);
+        lyricOverlayTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(lyricOverlayTitle, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, 10, 0, 0));
+
+        lyricOverlayStatus = Ui.text(this, "播放 USB 音乐后自动匹配同名 .lrc", 12, Palette.TX, false);
+        lyricOverlayStatus.setAlpha(0.55f);
+        lyricOverlayStatus.setSingleLine(true);
+        lyricOverlayStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(lyricOverlayStatus, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, 4, 0, 0));
+
+        LinearLayout controls = Ui.row(this);
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        lyricOverlayOffset = Ui.text(this, "偏移：0s", 12, Palette.TX, false);
+        lyricOverlayOffset.setAlpha(0.55f);
+        controls.addView(lyricOverlayOffset);
+        controls.addView(Ui.spacer(this));
+        controls.addView(overlayButton("提前 0.5s", new OnClickListener() {
+            public void onClick(View v) {
+                adjustLyricOffset(500);
+            }
+        }), Ui.lpm(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0, 0));
+        controls.addView(overlayButton("延后 0.5s", new OnClickListener() {
+            public void onClick(View v) {
+                adjustLyricOffset(-500);
+            }
+        }), Ui.lpm(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0, 0));
+        controls.addView(overlayButton("选择歌词", new OnClickListener() {
+            public void onClick(View v) {
+                showLyricPicker();
+            }
+        }), Ui.lpm(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0, 0));
+        controls.addView(overlayButton("自动匹配", new OnClickListener() {
+            public void onClick(View v) {
+                if (hub.clearManualUsbLyric()) {
+                    toast("已恢复自动匹配");
+                } else {
+                    toast("先播放 USB 音乐");
+                }
+            }
+        }), Ui.lpm(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0, 0));
+        col.addView(controls, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, 12, 0, 0));
+
+        lyricOverlayView = new LyricScrollView(this, Palette.LYRIC,
+                Palette.alpha(Palette.TX, 0x66), 28f);
+        lyricOverlayView.setEmptyText("当前没有 USB 音乐。请先播放 U 盘里的歌曲。");
+        col.addView(lyricOverlayView, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+                0, 10, 0, 0));
+
+        lyricOverlay = scrim;
+        stage.addView(scrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        scrim.setVisibility(View.GONE);
+    }
+
+    private TextView overlayButton(String label, OnClickListener click) {
+        TextView t = Ui.text(this, label, 13, Palette.TX, false);
+        t.setBackground(Ui.glass(12f, 0x18FFFFFF, 0x28FFFFFF));
+        t.setPadding(16, 9, 16, 9);
+        t.setOnClickListener(click);
+        return t;
+    }
+
+    private void adjustLyricOffset(int deltaMs) {
+        if (!hub.adjustUsbLyricOffset(deltaMs)) {
+            toast("先播放 USB 音乐");
+            return;
+        }
+        updateLyricOverlay();
+    }
+
+    private void updateLyricOverlay() {
+        if (lyricOverlay == null || lyricOverlay.getVisibility() != View.VISIBLE) return;
+        DataHub.Music m = hub.usbSlot;
+        boolean hasTrack = m != null && m.title != null && m.title.length() > 0;
+        if (!hasTrack) {
+            lyricOverlayTitle.setText("未在播放 USB 音乐");
+            lyricOverlayStatus.setText("播放 U 盘音乐后自动匹配同名 .lrc");
+            lyricOverlayOffset.setText("偏移：0s");
+            lyricOverlayView.setEmptyText("当前没有 USB 音乐。请先播放 U 盘里的歌曲。");
+            lyricOverlayView.setDocument(null, -1);
+            return;
+        }
+        String title = m.title == null ? "" : m.title;
+        if (m.artist != null && m.artist.length() > 0) title += " · " + m.artist;
+        lyricOverlayTitle.setText(title);
+        lyricOverlayStatus.setText(hub.usbLyricStatusText());
+        lyricOverlayOffset.setText("偏移：" + DataHub.formatOffset(m.lyricOffsetMs));
+        if (m.lyricDoc != null && m.lyricDoc.hasLines()) {
+            int idx = m.lyricIndex;
+            if (idx < 0) {
+                idx = m.lyricDoc.indexAt(m.realPosMs >= 0 ? m.realPosMs : 0,
+                        m.lyricOffsetMs);
+            }
+            lyricOverlayView.setDocument(m.lyricDoc, idx);
+        } else {
+            String empty = m.lyricLoading ? "正在后台匹配歌词…"
+                    : "未找到匹配歌词。\n请把同名 .lrc 放到 U 盘音乐同目录，"
+                    + "或点击「选择歌词」手动关联。";
+            lyricOverlayView.setEmptyText(empty);
+            lyricOverlayView.setDocument(null, -1);
+        }
+    }
+
+    private int lyricPickerToken;
+
+    private void showLyricPicker() {
+        if (lyricOverlay == null) return;
+        closeLyricPicker();
+        final FrameLayout scrim = Ui.frame(this);
+        scrim.setBackgroundColor(0xFB05070A);
+        scrim.setClickable(true);
+        scrim.setPadding(34, 28, 34, 28);
+
+        LinearLayout col = Ui.col(this);
+        scrim.addView(col, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(Ui.text(this, "选择歌词文件", 20, Palette.TX, true));
+        lyricPickerStatus = Ui.text(this, "正在扫描 U 盘中的 .lrc…", 12, Palette.TX, false);
+        lyricPickerStatus.setAlpha(0.5f);
+        head.addView(lyricPickerStatus, Ui.lpm(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0, 0));
+        head.addView(Ui.spacer(this));
+        head.addView(overlayButton("关闭", new OnClickListener() {
+            public void onClick(View v) {
+                closeLyricPicker();
+            }
+        }));
+        col.addView(head, Ui.lp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        lyricPickerList = Ui.col(this);
+        lyricPickerList.setPadding(0, 0, 0, 10);
+        sv.addView(lyricPickerList, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        col.addView(sv, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+                0, 12, 0, 0));
+
+        lyricOverlay.addView(scrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        scrim.bringToFront();
+        lyricPickerOverlay = scrim;
+        final int token = ++lyricPickerToken;
+        hub.listUsbLyrics(new DataHub.LyricListCallback() {
+            public void onList(final java.util.ArrayList<String> paths) {
+                if (token != lyricPickerToken || lyricPickerOverlay != scrim
+                        || !scrim.isShown()) return;
+                populateLyricPicker(paths);
+            }
+        });
+    }
+
+    private void populateLyricPicker(java.util.ArrayList<String> paths) {
+        if (lyricPickerList == null) return;
+        lyricPickerList.removeAllViews();
+        if (paths == null || paths.isEmpty()) {
+            lyricPickerStatus.setText("未找到 .lrc 文件");
+            TextView hint = Ui.text(this,
+                    "没有找到可选的歌词文件。请把 .lrc 放到 U 盘，"
+                    + "支持 UTF-8 / GBK，文件名或 [ti:] 与歌名对应。",
+                    13, Palette.TX, false);
+            hint.setAlpha(0.6f);
+            hint.setLineSpacing(0, 1.35f);
+            lyricPickerList.addView(hint, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, 16, 0, 0));
+            return;
+        }
+        lyricPickerStatus.setText("共 " + paths.size() + " 个 .lrc · 点一下关联");
+        String currentPath = hub.usbSlot.lyricPath == null ? "" : hub.usbSlot.lyricPath;
+        int count = Math.min(paths.size(), 200);
+        for (int i = 0; i < count; i++) {
+            final String path = paths.get(i);
+            String name = baseName(path);
+            LinearLayout row = Ui.col(this);
+            boolean selected = path.equals(currentPath);
+            row.setBackground(Ui.glass(12f, selected ? 0x332E6BF0 : 0x12FFFFFF,
+                    selected ? Palette.ACC : 0x1FFFFFFF));
+            row.setPadding(14, 9, 14, 9);
+            TextView file = Ui.text(this, name, 15, selected ? Palette.ACC : Palette.TX, true);
+            file.setSingleLine(true);
+            file.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.addView(file);
+            TextView full = Ui.text(this, path, 11, Palette.TX, false);
+            full.setAlpha(0.45f);
+            full.setSingleLine(true);
+            full.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            row.addView(full, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 0));
+            row.setOnClickListener(new OnClickListener() {
+                public void onClick(View v) {
+                    if (hub.bindManualUsbLyric(path)) {
+                        toast("已关联歌词：" + baseName(path));
+                        closeLyricPicker();
+                        updateLyricOverlay();
+                    } else {
+                        toast("先播放 USB 音乐");
+                    }
+                }
+            });
+            lyricPickerList.addView(row, Ui.lpm(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, i == 0 ? 0 : 8, 0, 0));
+        }
+    }
+
+    private void closeLyricPicker() {
+        lyricPickerToken++;
+        if (lyricPickerOverlay != null) {
+            android.view.ViewParent parent = lyricPickerOverlay.getParent();
+            if (parent instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) parent).removeView(lyricPickerOverlay);
+            }
+            lyricPickerOverlay = null;
+        }
+    }
+
+    private static String baseName(String path) {
+        if (path == null) return "";
+        int slash = path.lastIndexOf('/');
+        return slash >= 0 ? path.substring(slash + 1) : path;
     }
 
     /** 手动刷天气（出行卡点提示 / 设置页按钮）。 */
@@ -1574,6 +2073,14 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
     @Override
     public boolean dispatchKeyEvent(KeyEvent ev) {
         if (ev.getAction() == KeyEvent.ACTION_DOWN) {
+            if (lyricPickerOverlay != null && lyricPickerOverlay.isShown()) {
+                closeLyricPicker();
+                return true;
+            }
+            if (lyricOverlay != null && lyricOverlay.getVisibility() == View.VISIBLE) {
+                closeLyricOverlay();
+                return true;
+            }
             switch (ev.getKeyCode()) {
                 case KeyEvent.KEYCODE_BACK:
                     if (current >= 0) showPage(-1);
@@ -1605,185 +2112,92 @@ public class HomeActivity extends Activity implements ThemeState.Listener {
         }
     }
 
-    private static final int EDGE_PX = 48;     // 屏幕坐标下的边缘触发带
-    private static final int SWIPE_MIN = 90;   // 触发所需的最小横向位移
-
-    private float edgeDownX, edgeDownY;
-    private int edgeSide;                      // 0 无 / 1 左边缘 / 2 右边缘
-    private boolean edgeFired;
-
     private float pageDownX, pageDownY;
-    /** v2.9.2：DOWN 时的绝对坐标。MOVE 里 ev.getRawX() 已经是当前点，不能拿来
-     * 判"DOWN 落在哪"，必须存一份。应用条让路判定用它。 */
-    private float rawDownX;
-    private boolean pageFired;
-    /* Dock 常驻之后，落在 Dock 上的手势不再算"翻页"——否则在 Dock 上横滑
-     * （比如拖进度条）会顺手把页面翻走。 */
-    private final android.graphics.Rect dockHit = new android.graphics.Rect();
+    private float gestureW, gestureH, edgeBand;
+    private boolean gestureHandled;
     private boolean downOnDock;
-    /** 手势用的屏幕宽度（阈值都按它的比例算），见 dispatchTouchEvent 里的说明。 */
-    private float gestureW;
-    /* v1.0.2 第 1 项：两侧上滑快捷面板。起点落在左右两侧加宽触发带（设计宽 15%）
-     * 内、竖向主导上滑超过屏高 14% 就弹出面板。与翻页/边缘横滑靠方向支配互斥，
-     * 不存在同一手势两条件同时满足的歧义态。 */
-    private boolean quickFired;
-    private static final float QUICK_BAND_FRAC = 0.15f;   // 触发带 = 屏宽 15%
-    private static final float QUICK_DY_FRAC = 0.14f;     // 上滑距离 = 屏高 14%
-    private static final float QUICK_H = 720f;            // 设计高（竖向阈值分母）
+    private boolean appsCanScrollLeft, appsCanScrollRight;
+    private final android.graphics.Rect dockHit = new android.graphics.Rect();
+    private final int[] gestureOrigin = new int[2];
+    private static final float QUICK_BAND_FRAC = 0.15f;
+    private static final float QUICK_DY_FRAC = 0.14f;
 
     @Override
-    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
-        int w = getWindow() != null && getWindow().getDecorView() != null
-                ? getWindow().getDecorView().getWidth() : 0;
-        switch (ev.getActionMasked()) {
-            case android.view.MotionEvent.ACTION_DOWN:
-                edgeSide = 0;
-                edgeFired = false;
-                pageFired = false;
-                quickFired = false;
-                pageDownX = ev.getX();
-                pageDownY = ev.getY();
-                rawDownX = ev.getRawX();
-                downOnDock = dock != null && dock.getVisibility() == View.VISIBLE
-                        && dock.getGlobalVisibleRect(dockHit)
-                        && dockHit.contains((int) ev.getRawX(), (int) ev.getRawY());
-                /* 边缘手势的判定必须用**设计坐标**：ScalingRoot 把 1280x720 设计空间
-                 * 缩放到实屏（1920x1080 上的 1.5 倍），Activity 收到的 ev.getX() 已经是
-                 * 缩放后的值。原来直接拿它跟 EDGE_PX=48 比，1920 宽的实屏上 x<48 只对应
-                 * 屏幕最左 25px，而 ev.getX()=23 就被判成"左边缘右滑开抽屉"，
-                 * 于是双页切换的右滑被吃得干干净净（2026-10-15 实测）。
-                 * 这里统一换成设计坐标再比。 */
-                /* 手势阈值按**比例**算，不按绝对像素。
-                 * ScalingRoot 把 1280x720 设计空间缩放平移到实屏，Activity 收到的
-                 * ev.getX() 与设计坐标之间存在 scale + translation 两重变换，
-                 * 实测 1927px 宽的实屏上 x=200 到手只剩 31.3——拿固定 48 当边缘带
-                 * 会把屏幕左侧一大片都判成"左边缘手势"，双页切换的右滑被吃得干干净净
-                 * （2026-10-15 实测，用户反馈"左滑右滑都没反应"的根因之一）。
-                 * 改成：边缘带 = 实屏宽度的 3%，翻页阈值 = 实屏宽度的 10%。 */
-                /* ev.getX() 的坐标范围**不等于屏幕宽**——MIUI 的手势侧栏 + ScalingRoot
-                 * 的缩放平移会把坐标压掉（实测 1927px 宽的屏上 input 发 x=300，到
-                 * Activity 手里只剩 23）。所以比例阈值不能拿屏幕宽当分母，
-                 * 要拿"ScalingRoot 的设计宽"当分母：ev.getX() 就是设计坐标。
-                 * （2026-10-15 实测：拿 1927 当分母时 x=23 被判成左边缘手势，
-                 *  用户右滑切页被吃得干干净净。） */
-                /* 边缘带用**本次事件的坐标峰值**定，不用固定设计宽。
-                 * 实测（MIUI + ScalingRoot）：1927px 宽的实屏上 input 发 x=300，
-                 * Activity 收到 23；发 x=1500 收到约 1300。也就是 ev.getX() 大致
-                 * 落在 0..1900 这个范围里，但压缩比例不是常数。
-                 * 固定阈值必然误判（原来 edgeSide=1 把右滑切页全吃了）。
-                 * 改成：DOWN 时先记下 x，等第一次 MOVE 用"位移方向 + 起点占比"
-                 * 判断——只有起点真的落在最左/最右 6% 才算边缘手势。 */
-                gestureW = w > 0 ? w : 1920;
-                /* 边缘手势：起点落在坐标范围最左/最右 6% 才算。
-                 * 放在 MOVE 里判（首次位移时定），不用固定像素阈值——
-                 * 实测 ev.getX() 经过 ScalingRoot + MIUI 侧栏压缩后，
-                 * 固定 48px 会把起点 x=23（用户其实点在屏幕 x=300）误判成左边缘，
-                 * 右滑切页被吃得干干净净。 */
-                if (edgeSide != 0) {
-                    edgeDownX = ev.getX();
-                    edgeDownY = ev.getY();
-                }
-                break;
-            case android.view.MotionEvent.ACTION_MOVE:
-                if (current < 0 && home.isMinimBrandLongPressed()) return super.dispatchTouchEvent(ev);
-                /* ---- v1.0.2 第 1 项：两侧上滑 = 快捷面板（优先于翻页判定）----
-                 * 起点在左右两侧 15% 触发带内 + 上滑主导 + 位移超屏高 14% 才触发。
-                 * 只在首页（current < 0）生效，**卡片页与信息页**都支持（v1.0.2 补，
-                 * 用户要求两页手势与范围一致）；极简页不启用。翻页是横滑主导、
-                 * 边缘手势是横向内向滑，方向支配三者互斥。面板已开着时再上滑不重复触发。 */
-                if (!quickFired && !edgeFired && !pageFired && edgeSide == 0
-                        && current < 0
-                        && (home.pageIndex() == 0 || home.pageIndex() == 1)
-                        && (quickPanel == null || !quickPanel.isShowing())) {
-                    float qdx = ev.getX() - pageDownX;
-                    float qdy = ev.getY() - pageDownY;
-                    float band = gestureW > 0 ? gestureW * QUICK_BAND_FRAC : 0;
-                    float dyNeed = QUICK_H * QUICK_DY_FRAC;
-                    boolean inBand = pageDownX <= band || pageDownX >= gestureW - band;
-                    if (inBand && qdy < -dyNeed && Math.abs(qdy) > Math.abs(qdx) * 1.5f
-                            && !home.isPickingUpCard()) {
-                        quickFired = true;
-                        quickPanel.show(pageDownX <= band ? 1 : 2);
-                        return true;
-                    }
-                }
-                /* 首次位移时定边缘手势：起点在坐标范围最左/最右一小条内才算。
-                 * 用绝对值 6 而不是比例——实测 MIUI + ScalingRoot 会把坐标大幅
-                 * 压缩（屏幕 x=300 → 收到 23，约 13 倍），比例阈值（哪怕 6%）
-                 * 依然会把普通起点误判成边缘，双页切换被吃光。
-                 * 只有真的按在屏幕最边缘那十几个像素上，才会收到 x<6。 */
-                if (!edgeFired && !pageFired && edgeSide == 0 && current < 0) {
-                    if (pageDownX <= 6f) edgeSide = 1;
-                    else if (pageDownX >= gestureW - 6f) edgeSide = 2;
-                    if (edgeSide != 0) {
-                        edgeDownX = pageDownX;
-                        edgeDownY = pageDownY;
-                    }
-                }
-                if (edgeSide != 0 && !edgeFired) {
-                    float dx = ev.getX() - edgeDownX;
-                    float dy = ev.getY() - edgeDownY;
-                    boolean inward = edgeSide == 1 ? dx > SWIPE_MIN : dx < -SWIPE_MIN;
-                    if (inward && Math.abs(dx) > Math.abs(dy) * 1.5f) {
-                        edgeFired = true;
-                        showPage(edgeSide == 1 ? PAGE_APPS : PAGE_SETTINGS);
-                        return true;   // 吃掉这次手势，别再传给卡片
-                    }
-                } else if (current < 0 && !pageFired && edgeSide == 0 && !downOnDock
-                        && !home.isPickingUpCard()) {
-                    /* 首页：左右滑 = 在两套主页布局之间切换（v1.7.0 双主页）。
-                     * v1.0.2 第 6 项：设置里开启「锁定当前主页」后不再切换，
-                     * 用户仍可以从设置里的入口主动换样式。锁定重启保留（Prefs 落盘）。
-                     * 手势放在 Activity 的 dispatchTouchEvent 里做，而不是
-                     * HomeScreen 的 onInterceptTouchEvent——后者会被子 View
-                     * （尤其是 信息页那片铺满的 NavPanels）挡住收不到事件，
-                     * 实测"左滑进得去、右滑回不来"。
-                     * v1.9.6：极简页长按拾起卡片时不抢手势，让给"拖卡换位"。
-                     * v2.9.2：卡片页应用条内横滑选 app 时也让路——否则同一份
-                     * 手势既滑 app 又翻页（用户实测"明明在选 app 却翻了页"）。
-                     * 让路条件带方向：应用条还能往这个方向滑才让（贴尽头继续
-                     * 同向滑 = 翻页意图，手势照常接管）。 */
-                    // 阈值按比例：见上面边缘带的说明
-                    float dx = ev.getX() - pageDownX;
-                    float dy = ev.getY() - pageDownY;
-                    float need = gestureW > 0 ? gestureW * 0.10f : SWIPE_MIN;
-                    int swipeDir = dx < 0 ? -1 : 1;
-                    if (Math.abs(dx) > need && Math.abs(dx) > Math.abs(dy) * 1.6f
-                            && !home.canSwipeAppsAt(rawDownX, swipeDir)
-                            && !homeLocked()
-                            && (quickPanel == null || !quickPanel.isShowing())) {
-                        pageFired = true;
-                        /* v1.9.16：三页循环——左滑下一页、右滑上一页，两端自动绕回。 */
-                        int np = (home.pageIndex() + (dx < 0 ? 1 : -1) + 3) % 3;
-                        home.setPage(np, true);
-                        return true;
-                    }
-                } else if (current >= 0 && !pageFired && edgeSide == 0 && !downOnDock) {
-                    // 内页之间翻页：左滑下一页 / 右滑上一页
-                    float dx2 = ev.getX() - pageDownX;
-                    float dy2 = ev.getY() - pageDownY;
-                    float need2 = gestureW > 0 ? gestureW * 0.12f : SWIPE_MIN;
-                    if (Math.abs(dx2) > need2 && Math.abs(dx2) > Math.abs(dy2) * 1.6f) {
-                        pageFired = true;
-                        int next = current + (dx2 < 0 ? 1 : -1);
-                        if (next >= 0 && next < PAGE_COUNT) showPage(next);
-                        return true;
-                    }
-                }
-                break;
-            case android.view.MotionEvent.ACTION_UP:
-            case android.view.MotionEvent.ACTION_CANCEL:
-                boolean eaten = edgeFired || pageFired || quickFired;
-                edgeSide = 0;
-                edgeFired = false;
-                pageFired = false;
-                quickFired = false;
-                if (eaten) return true;
-                break;
-            default:
-                break;
+    public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (lyricOverlay != null && lyricOverlay.getVisibility() == View.VISIBLE) {
+            return super.dispatchTouchEvent(event);
         }
-        return super.dispatchTouchEvent(ev);
+        if (scalingRoot == null || home == null || scalingRoot.getWidth() == 0) {
+            return super.dispatchTouchEvent(event);
+        }
+        int action = event.getActionMasked();
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            gestureHandled = false;
+            scalingRoot.getLocationInWindow(gestureOrigin);
+            pageDownX = event.getX() - gestureOrigin[0];
+            pageDownY = event.getY() - gestureOrigin[1];
+            gestureW = scalingRoot.getWidth();
+            gestureH = scalingRoot.getHeight();
+            edgeBand = 12f * scalingRoot.getContentScale();
+            downOnDock = dock != null && dock.getVisibility() == View.VISIBLE
+                    && dock.getGlobalVisibleRect(dockHit)
+                    && dockHit.contains((int) event.getX(), (int) event.getY());
+            appsCanScrollLeft = current < 0 && home.canSwipeAppsAt(event.getX(), event.getY(), -1);
+            appsCanScrollRight = current < 0 && home.canSwipeAppsAt(event.getX(), event.getY(), 1);
+        } else if (gestureHandled) {
+            return true;
+        } else if (action == android.view.MotionEvent.ACTION_MOVE && event.getPointerCount() == 1
+                && (quickPanel == null || !quickPanel.isShowing())) {
+            float deltaX = event.getX() - gestureOrigin[0] - pageDownX;
+            float deltaY = event.getY() - gestureOrigin[1] - pageDownY;
+            if (handleSwipe(event, deltaX, deltaY)) {
+                gestureHandled = true;
+                return true;
+            }
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    private boolean handleSwipe(android.view.MotionEvent event, float deltaX, float deltaY) {
+        boolean onHome = current < 0;
+        if (onHome && (home.isMinimBrandLongPressed() || home.isPickingUpCard())) return false;
+        float distance = Math.abs(deltaX);
+        float band = gestureW * QUICK_BAND_FRAC;
+        if (onHome && home.pageIndex() != 2 && quickPanel != null
+                && (pageDownX <= band || pageDownX >= gestureW - band)
+                && -deltaY > gestureH * QUICK_DY_FRAC && -deltaY > distance * 1.5f) {
+            cancelChildTouch(event);
+            quickPanel.show(pageDownX <= band ? 1 : 2);
+            return true;
+        }
+        if (downOnDock || distance <= Math.abs(deltaY) * 1.6f) return false;
+        if (onHome && (pageDownX <= edgeBand || pageDownX >= gestureW - edgeBand)) {
+            boolean fromLeft = pageDownX <= edgeBand;
+            if ((fromLeft ? deltaX : -deltaX) < 90f * scalingRoot.getContentScale()) return false;
+            cancelChildTouch(event);
+            showPage(fromLeft ? PAGE_APPS : PAGE_SETTINGS);
+            return true;
+        }
+        if (distance <= gestureW * (onHome ? 0.10f : 0.12f)) return false;
+        int step = deltaX < 0 ? 1 : -1;
+        if (onHome) {
+            if (homeLocked() || (deltaX < 0 ? appsCanScrollLeft : appsCanScrollRight)) return false;
+            cancelChildTouch(event);
+            home.setPage((home.pageIndex() + step + 3) % 3, true);
+        } else {
+            int next = current + step;
+            if (next < 0 || next >= PAGE_COUNT) return false;
+            cancelChildTouch(event);
+            showPage(next);
+        }
+        return true;
+    }
+
+    private void cancelChildTouch(android.view.MotionEvent event) {
+        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(event);
+        cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
+        super.dispatchTouchEvent(cancel);
+        cancel.recycle();
     }
 
     /* ================= 杂项 ================= */
