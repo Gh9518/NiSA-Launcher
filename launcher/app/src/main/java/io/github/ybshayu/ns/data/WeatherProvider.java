@@ -113,7 +113,7 @@ public final class WeatherProvider {
 
     public void start() {
         if (started) return;
-        ctx = VehicleProvider.AppCtx.get();
+        ctx = hub.getContext();
         if (ctx == null) return;
         started = true;
 

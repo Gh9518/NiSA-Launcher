@@ -13,9 +13,12 @@ import android.widget.TextView;
 
 import io.github.ybshayu.ns.binder.RadioClient;
 import io.github.ybshayu.ns.data.DataHub;
+import io.github.ybshayu.ns.recv.FnMusicBridge;
 import io.github.ybshayu.ns.ui.IconPaths;
+import io.github.ybshayu.ns.ui.MusicSourcePicker;
 import io.github.ybshayu.ns.ui.IconView;
 import io.github.ybshayu.ns.ui.Palette;
+import io.github.ybshayu.ns.ui.PlayProgressView;
 import io.github.ybshayu.ns.ui.Ui;
 
 /**
@@ -44,9 +47,11 @@ public class MusicCard extends LinearLayout {
         void onMusicNext();
     }
 
-    /** 歌词字号上下限（设计单位 px）：宽档 / 窄档。 */
-    private static final float LYRIC_HI_WIDE = 42f, LYRIC_LO_WIDE = 16f;
-    private static final float LYRIC_HI_COMPACT = 30f, LYRIC_LO_COMPACT = 12f;
+    /** 歌词字号上下限（设计单位 px）：宽档 / 窄档。v1.0.37 收敛上限，避免单行撑满整卡。 */
+    private static final float LYRIC_HI_WIDE = 40f, LYRIC_LO_WIDE = 16f;
+    private static final float LYRIC_HI_COMPACT = 24f, LYRIC_LO_COMPACT = 12f;
+    /** v1.0.37：歌词最大行宽占歌词区宽度的比例（85%，左右各留约 7.5% 呼吸空间）。 */
+    private static final float LYRIC_WIDTH_RATIO = 0.85f;
 
     /* v2.3.6：控制键使用「竖条 + 实心三角」。原来的 IconPaths.PREV/NEXT 里
      * 那条竖线是**开放路径**，fill 模式下画不出来（只有三角可见），所以这里定义
@@ -57,8 +62,11 @@ public class MusicCard extends LinearLayout {
     private static final String I_NEXT = "M16.9 5h2.6v14h-2.6Z M4.5 5L14.8 12 4.5 19Z";
 
     private final TextView title, artist;
+    /** v1.0.36：右上角五档音源切换按钮。 */
+    private final TextView srcBtn;
+    /** v1.0.4：飞牛音乐控件来源标识（仅官方飞牛音乐播放时点亮）。 */
+    private final TextView fnBadge;
     private final LinearLayout keys;
-    private final TextView timeLabel;
     private final FrameLayout lyricBox;
     private final TextView lyric;
     /**
@@ -70,12 +78,18 @@ public class MusicCard extends LinearLayout {
     private final TextView bigText, subText;
     private final FrameLayout[] keyBox = new FrameLayout[3];
     private final IconView playIcon;
+    /* v1.0.26：播放进度行（已播 / 细进度线 / 总长），无进度的音源整行隐藏。 */
+    private final LinearLayout progRow;
+    private final PlayProgressView progBar;
+    private final TextView progNow, progTotal;
 
     private Listener listener;
     private boolean compact;
     private boolean playing;
     /** 当前歌词位显示的是占位提示（未在播放）而不是真歌词 —— 此时不做字号自适应。 */
     private boolean placeholder;
+    private String fnHintCache = "";
+    private long fnHintAt;
 
     public MusicCard(Context c) {
         super(c);
@@ -85,6 +99,11 @@ public class MusicCard extends LinearLayout {
 
         /* ---- 第一行：歌名 · 歌手（**居中**，v2.3.6 用户要求）+ 右上角时间 ---- */
         FrameLayout head = Ui.frame(c);
+        fnBadge = Ui.text(c, "飞牛音乐", 11, Palette.TX, true);
+        fnBadge.setAlpha(0.55f);
+        fnBadge.setVisibility(GONE);
+        head.addView(fnBadge, Ui.flGravity(LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL));
         LinearLayout mid = Ui.row(c);
         mid.setGravity(Gravity.CENTER);
         title = Ui.text(c, "未连接", 21, Palette.TX, true);
@@ -100,11 +119,24 @@ public class MusicCard extends LinearLayout {
         head.addView(mid, Ui.flGravity(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
 
-        /* 时间叠在右上角（不占中央宽度，歌名/歌手才真正居中）。 */
-        timeLabel = Ui.text(c, "", 11, Palette.TX, false);
-        timeLabel.setAlpha(0.45f);
-        timeLabel.setSingleLine(true);
-        head.addView(timeLabel, Ui.flGravity(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
+        /* v1.0.44：右上角仅保留五档音源切换按钮（不占中央宽度，歌名/歌手仍居中）。 */
+        srcBtn = Ui.text(c, FnMusicBridge.sourceShort(c) + " ▾", 13, Palette.ACC, true);
+        srcBtn.setSingleLine(true);
+        srcBtn.setGravity(Gravity.CENTER);
+        srcBtn.setPadding(14, 6, 14, 6);
+        srcBtn.setBackground(Ui.chip());
+        srcBtn.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                MusicSourcePicker.show(getContext(),
+                        FnMusicBridge.currentSource(getContext()),
+                        new MusicSourcePicker.Listener() {
+                            public void onSelect(int mode) {
+                                DataHub.get(getContext()).selectMusicSource(mode);
+                            }
+                        });
+            }
+        });
+        head.addView(srcBtn, Ui.flGravity(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
                 Gravity.END | Gravity.CENTER_VERTICAL));
 
         /* v2.3.6：音源标签（蓝牙/本地/在线）去掉 —— 车机上只有一个音源，
@@ -171,6 +203,27 @@ public class MusicCard extends LinearLayout {
         for (int i = 0; i < 3; i++) {
             keys.addView(keyBox[i], Ui.lpm(0, LayoutParams.MATCH_PARENT, 1f, 0, 0, 0, 0));
         }
+
+        /* ---- v1.0.26：播放进度行（歌词下方、三键上方） ---- */
+        progRow = Ui.row(c);
+        progRow.setGravity(Gravity.CENTER_VERTICAL);
+        progNow = Ui.text(c, "--:--", 13, Palette.TX, false);
+        progNow.setAlpha(0.85f);
+        progNow.setSingleLine(true);
+        progRow.addView(progNow);
+        progBar = new PlayProgressView(c);
+        progBar.setColors(0x44FFFFFF, Palette.ACC);
+        progRow.addView(progBar, Ui.lpm(0, 5, 1f, 10, 0, 10, 0));
+        progTotal = Ui.text(c, "/ --:--", 13, Palette.TX, false);
+        progTotal.setAlpha(0.85f);
+        progTotal.setSingleLine(true);
+        progRow.addView(progTotal);
+        progRow.setVisibility(GONE);
+        addView(progRow, Ui.lpm(LayoutParams.MATCH_PARENT, 18, 0, 0, 2, 0, 6));
+
+        /* v1.0.27：三键必须排在进度行之后（歌词 → 进度 → 三键），
+         * 原来先 addView(keys) 再 addView(progRow)，真机上进度行落到了按钮下面，
+         * 与预览不一致。 */
         addView(keys, Ui.lpm(LayoutParams.MATCH_PARENT, 56, 0, 0, 0, 0, 0));
 
         playIcon = (IconView) keyBox[1].getChildAt(0);
@@ -226,6 +279,8 @@ public class MusicCard extends LinearLayout {
     public void update(DataHub hub) {
         DataHub.Music m = hub.now;
         if (m == null) return;
+        String btn = FnMusicBridge.sourceShort(getContext()) + " ▾";
+        if (!btn.equals(srcBtn.getText().toString())) srcBtn.setText(btn);
         /* v2.8.0：RADIO(1) / USB_MUSIC(2) 走新布局；其余（蓝牙）走原来的方法，一字未改。 */
         if (m.source == 1 || m.source == 2) {
             updateNonBt(m);
@@ -234,22 +289,32 @@ public class MusicCard extends LinearLayout {
         updateBt(m);
     }
 
-    /** 蓝牙：原有逻辑原样保留。 */
+    /** 蓝牙 / 飞牛音乐 / 汽水音乐：原有蓝牙逻辑保留，来源 App 播放时点亮标识与专属占位。 */
     private void updateBt(DataHub.Music m) {
+        boolean fn = m.source == DataHub.SRC_FN_MUSIC;
+        boolean has = m.hasData();
+        boolean idleFn = fn || (!has && io.github.ybshayu.ns.recv.FnMusicBridge.currentSource(
+                getContext()) <= io.github.ybshayu.ns.data.Prefs.MUSIC_SRC_QS);
+        fnBadge.setVisibility(idleFn ? VISIBLE : GONE);
+        if (idleFn) {
+            String label = io.github.ybshayu.ns.recv.FnMusicBridge.sourceShort(getContext());
+            if (!label.equals(fnBadge.getText().toString())) fnBadge.setText(label);
+        }
         if (midCol.getVisibility() != GONE) {
             midCol.setVisibility(GONE);
             lyric.setVisibility(VISIBLE);
         }
-        boolean has = m.hasData();
 
         if (!has) {
-            if (!"未连接".equals(title.getText().toString())) {
-                title.setText("未连接");
-                title.setAlpha(0.5f);
+            String shortName = io.github.ybshayu.ns.recv.FnMusicBridge.sourceShort(getContext());
+            String idleTitle = idleFn ? shortName : "未连接";
+            if (!idleTitle.equals(title.getText().toString())) {
+                title.setText(idleTitle);
+                title.setAlpha(idleFn ? 0.75f : 0.5f);
             }
             artist.setText("");
-            showPlaceholder("未在播放");
-            if (timeLabel.getText().length() > 0) timeLabel.setText("");
+            showPlaceholder(idleFn ? fnIdleHint() : "未在播放");
+            showIdleProgress();
             setPlaying(false);
             setDimKeys(true);
             return;
@@ -269,17 +334,41 @@ public class MusicCard extends LinearLayout {
         setPlaying(m.playing);
         int totalSec = (int) (m.durationMs / 1000);
         int nowSec = m.progressSec();
-        String tl = fmt(nowSec) + " / " + fmt(totalSec);
-        if (!tl.equals(timeLabel.getText().toString())) timeLabel.setText(tl);
+        showProgress(nowSec, totalSec);
+    }
+
+    /** v1.0.28：进度行始终显示已播 / 进度线 / 总长，不再按音源隐藏时间。 */
+    private void showProgress(int nowSec, int totalSec) {
+        if (progRow.getVisibility() != VISIBLE) progRow.setVisibility(VISIBLE);
+        if (progNow.getVisibility() != VISIBLE) progNow.setVisibility(VISIBLE);
+        if (progTotal.getVisibility() != VISIBLE) progTotal.setVisibility(VISIBLE);
+        String n = fmt(nowSec);
+        if (!n.equals(progNow.getText().toString())) progNow.setText(n);
+        String t = totalSec > 0 ? "/ " + fmt(totalSec) : "/ --:--";
+        if (!t.equals(progTotal.getText().toString())) progTotal.setText(t);
+        progBar.setRatio(totalSec > 0 && nowSec >= 0
+                ? (float) nowSec / (float) totalSec : 0f);
+    }
+
+    /** 无播放数据时仍保留时间栏（--:-- / 进度线 / --:--），不整行消失。 */
+    private void showIdleProgress() {
+        showProgress(-1, 0);
+    }
+
+    /** 00:00 形式；sec<0（未知）显示 --:--。 */
+    private static String fmt2(int sec) {
+        if (sec < 0) return "--:--";
+        return String.format(java.util.Locale.US, "%02d:%02d", sec / 60, sec % 60);
     }
 
     /**
      * v2.8.0：USB / FM。中部换成「大号主视觉 + 小字副标」，标题行沿用同一套位置。
      *
-     * <p>USB：大号已播时间 + "/ 总时长"。右上角时间留空（中部已有，重复没意义）。
+     * <p>USB：大号已播时间 + "/ 总时长"。右上角仅保留音源切换（时间已在中部显示）。
      * <p>FM：大号频率 + 立体声（没有就不显示副标）。这车不推 RDS 台名，所以不设计台名字段。
      */
     private void updateNonBt(DataHub.Music m) {
+        fnBadge.setVisibility(GONE);
         boolean isRadio = m.source == 1;
         boolean has = isRadio ? m.freq > 0 : m.hasData();
 
@@ -295,7 +384,7 @@ public class MusicCard extends LinearLayout {
             bigText.setText("");
             subText.setText("未在播放");
             subText.setVisibility(VISIBLE);
-            if (timeLabel.getText().length() > 0) timeLabel.setText("");
+            showIdleProgress();
             setPlaying(false);
             setDimKeys(true);
             return;
@@ -314,19 +403,40 @@ public class MusicCard extends LinearLayout {
             String sub = m.stereo ? "立体声" : "";
             if (!sub.equals(subText.getText().toString())) subText.setText(sub);
             subText.setVisibility(sub.length() > 0 ? VISIBLE : GONE);
-            if (timeLabel.getText().length() > 0) timeLabel.setText("");
+            showIdleProgress();
         } else {
             String t = m.title == null ? "" : m.title;
             if (!t.equals(title.getText().toString())) title.setText(t);
             String a = m.artist == null ? "" : m.artist;
             if (!a.equals(artist.getText().toString())) artist.setText(a);
 
-            bigText.setText(fmt(m.progressSec()));
-            subText.setText("/ " + fmt((int) (m.durationMs / 1000)));
+            int totalSec = (int) (m.durationMs / 1000);
+            int nowSec = m.progressSec();
+            bigText.setText(fmt2(nowSec));
+            subText.setText(totalSec > 0 ? "/ " + fmt2(totalSec) : "/ --:--");
             subText.setVisibility(VISIBLE);
-            if (timeLabel.getText().length() > 0) timeLabel.setText("");
+            showProgress(nowSec, totalSec);
         }
         setPlaying(m.playing);
+    }
+
+    /** 无播放时给出明确原因：未安装 / 未授权通知读取 / 等待播放（3 秒缓存）。 */
+    private String fnIdleHint() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (fnHintCache.length() > 0 && now - fnHintAt < 3000L) return fnHintCache;
+        Context c = getContext();
+        String hint;
+        if (io.github.ybshayu.ns.recv.FnMusicBridge.installedPackage(c) == null) {
+            hint = "未检测到" + io.github.ybshayu.ns.recv.FnMusicBridge.sourceShort(c);
+        } else if (!io.github.ybshayu.ns.recv.FnMusicBridge.isAuthorized(c)) {
+            hint = "请到设置页开启通知读取授权";
+        } else {
+            hint = "播放" + io.github.ybshayu.ns.recv.FnMusicBridge.sourceShort(c)
+                    + "后显示歌词与控制";
+        }
+        fnHintCache = hint;
+        fnHintAt = now;
+        return hint;
     }
 
     private void setPlaying(boolean p) {
@@ -382,7 +492,7 @@ public class MusicCard extends LinearLayout {
      * <b>用户要求"不同歌词长度都要能完全显示 + 字体尽量大"</b>，所以宁可缩小也不截断。
      */
     private void fitLyric() {
-        final int avail = lyricBox.getWidth();
+        final int avail = (int) (lyricBox.getWidth() * LYRIC_WIDTH_RATIO);
         if (avail <= 0) {
             lyricBox.post(new Runnable() {
                 public void run() {
@@ -411,7 +521,7 @@ public class MusicCard extends LinearLayout {
     }
 
     private static String fmt(int sec) {
-        if (sec <= 0) return "--:--";
-        return String.format(java.util.Locale.US, "%02d:%02d", sec / 60, sec % 60);
+        if (sec < 0) return "--:--";
+        return fmt2(sec);
     }
 }

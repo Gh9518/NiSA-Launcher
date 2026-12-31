@@ -21,6 +21,10 @@ public class ScalingRoot extends FrameLayout {
     protected void onMeasure(int wms, int hms) {
         int w = MeasureSpec.getSize(wms);
         int h = MeasureSpec.getSize(hms);
+        /* v1.0.39：软键盘弹出时若窗口被压缩，保持屏幕物理高度作为缩放基准，
+         * 避免整棵视图树在输入过程中反复改变 scale 导致输入法被收起或光标错位。 */
+        int displayH = getResources().getDisplayMetrics().heightPixels;
+        if (h < displayH * 0.8f) h = displayH;
         View child = getChildCount() > 0 ? getChildAt(0) : null;
         if (child != null) {
             float scale;

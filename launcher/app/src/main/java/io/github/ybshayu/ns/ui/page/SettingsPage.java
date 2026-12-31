@@ -4,103 +4,75 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewParent;
+import android.view.inputmethod.InputMethodInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Toast;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import io.github.ybshayu.ns.data.DataHub;
-import io.github.ybshayu.ns.data.Health;
+import io.github.ybshayu.ns.data.FnDirectConfig;
 import io.github.ybshayu.ns.data.Prefs;
 import io.github.ybshayu.ns.data.WeatherCities;
 import io.github.ybshayu.ns.diag.FlightLog;
+import io.github.ybshayu.ns.recv.FnDirectClient;
+import io.github.ybshayu.ns.recv.FnMusicBridge;
+import io.github.ybshayu.ns.ui.MusicSourcePicker;
 import io.github.ybshayu.ns.ui.Palette;
 import io.github.ybshayu.ns.ui.Ui;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 
 /**
- * 设置页（规范 §9）。
+ * 设置页（v1.0.48：仅保留主页，系统自检移至左栏，删除更新记录与极简相关设置）。
  *
- * 左栏：桌面开关 / 天气 / 飞行日志 / 原车系统设置入口。
- * 右栏：颜色自定义——10 个槽位 × 27 色板，默认全 0 即规范原样。
+ * 左栏：桌面 / 系统自检 / 关于（仅版本号）。
+ * 右栏：音乐播放控件（五档音源与飞牛 FN Connect）/ 飞行日志。
  */
 public class SettingsPage extends Page {
 
     public interface Listener {
-        void onOpenPage(int which);
 
-        /** v2.4.4：导航信息显示开关变了，主页要立即生效。 */
+        /** 导航信息显示开关变了，主页要立即生效。 */
         void onNavInfoChanged();
-        /** v1.0.2 第 6 项：主页锁定开关变了，Activity 立即生效。 */
-        void onHomeLockChanged();
-        void onColorsChanged();
         void onWeatherCity(int adcode, String name);
         void onWeatherRefresh();
+        /** 打开主页 4 格快捷方式选择器。 */
+        void onPickShortcut(int slot);
+        /** 打开权限引导层。 */
+        void onOpenPermissionGuide();
+        /** 昼夜主题档位（自动 / 白天 / 夜晚）变更后刷新 Activity。 */
+        void onThemeModeChanged();
         void toast(String msg);
     }
 
-    /* 槽位 0：导航压暗；1：卡片页导航信息；2：信息页导航信息；3：锁定当前主页（v1.0.2） */
-    private final View[] switches = new View[4];
-    /** v1.0.2 第 6 项：「锁定当前主页」行的副文字（实时显示当前主页样式）。 */
-    private TextView lockDesc;
-
-    /* ---------- 色板（index 0 = 默认，用 v5 原色） ---------- */
-    private static final int[] SWATCHES = {
-            0x00000000,
-            0xFFFFFFFF, 0xFFF2F6FC, 0xFFD5DBE3, 0xFF9AA5B1, 0xFF5D6B7C, 0xFF17202C,
-            0xFFFF5257, 0xFFC62828, 0xFFFF9F43, 0xFFFFB020, 0xFFFFD54D,
-            0xFF2ECF74, 0xFF1FA05C, 0xFF4DD0C4, 0xFFA7F3D0,
-            0xFF4FC3F7, 0xFF9FD8FF, 0xFF2E6BF0, 0xFF5B7CFF, 0xFFB39DDB, 0xFFD9C8FF, 0xFF7A3FF0,
-            0xFFF48FB1, 0xFFFF6B9D, 0xFFB47700, 0xFFF5E6C8,
-    };
-    private static final String[] SWATCH_NAMES = {
-            "默认",
-            "白", "浅白", "银灰", "灰", "深灰", "墨黑",
-            "红", "深红", "橙", "琥珀", "黄",
-            "绿", "深绿", "青", "薄荷",
-            "天蓝", "淡蓝", "蓝", "靛蓝", "紫", "淡紫", "深紫",
-            "粉", "玫红", "棕", "米",
-    };
-
-    /**
-     * v2.5.8：5 组 → 3 组。删掉「页面文字」「首页文字」两组 ——
-     * 顶栏与导航区大字现在由壁纸亮度自动切深浅（v2.5.1），手调色只会被覆盖，
-     * 留着就是让用户白调一顿。保留的三组与壁纸亮度无关。
-     */
-    private static final int[][] SECTIONS = {
-            {Palette.SLOT_CARD_DAY, Palette.SLOT_CARD_NIGHT},
-            {Palette.SLOT_LANE_DAY, Palette.SLOT_LANE_NIGHT},
-            {Palette.SLOT_LANE_ADV_DAY, Palette.SLOT_LANE_ADV_NIGHT},
-    };
-    private static final String[] SECTION_NAMES = {
-            "卡片底色", "普通车道箭头", "推荐车道箭头",
-    };
-    private static final String[] SECTION_HINTS = {
-            "底部三张卡与 Dock", "车道条里普通箭头", "导航时推荐的那条车道",
-    };
-
-    private static final int SW_SIZE = 40;
-    private static final int SW_COLS = 6;
-
-    private final View[][] dotGrid = new View[SECTIONS.length][2];
-    private final TextView[][] curLabel = new TextView[SECTIONS.length][2];
+    /* 槽位 0：导航压暗；1：主页导航信息 */
+    private final View[] switches = new View[2];
 
     private Prefs prefs;
     private Listener listener;
-    /** v2.0.2：设置页“关于/更新记录”浮层。 */
-    private View changelogOverlay;
 
     /* v2.1.5：系统自检面板。每 2 秒刷一次，但只在页面可见时才真的更新。 */
-    private TextView[] healthBinder;
     private TextView healthAmap, healthWeather, healthNet, healthGps, healthLog;
+    /** v1.0.7：音乐播放控件来源切换行的两个选项。 */
+    private TextView musicSrcLabel, musicSrcStatus;
+    /** v1.0.19：音乐控件连接状态副标题（实时刷新）。 */
+    private TextView fnStatus;
+    /** v1.0.20：权限设置与引导行副标题。 */
+    private TextView permDesc;
     private final Runnable healthRefresh = new Runnable() {
         public void run() {
             if (isShown()) refreshHealth();
@@ -109,7 +81,7 @@ public class SettingsPage extends Page {
     };
 
     public SettingsPage(Context c) {
-        super(c, "设置", "桌面设置 · 系统设置走原车应用");
+        super(c, "设置", "桌面设置 · 飞牛音乐 · 飞行日志");
 
         LinearLayout wrap = Ui.row(c);
         body.addView(wrap, Ui.lp(LayoutParams.MATCH_PARENT, 0, 1f));
@@ -133,29 +105,75 @@ public class SettingsPage extends Page {
         left.addView(p1, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         c1.addView(panelTitle(c, "桌面"));
-        /* v2.5.2：删掉「红绿灯倒计时」与「昼夜自动切换」两个空壳开关 ——
-         * 前者的 apply() 是 `case 0: break`，后者同样空实现，点了只会弹「已保存」。
-         * 红绿灯本来就跟着广播走；昼夜自动由车灯/时段驱动，且壁纸页已有「自动/白天/夜间」
-         * 三档（优先级最高），再放一个开关就是两处控制同一件事。 */
-        c1.addView(rowToggle(c, 0, "导航时压暗壁纸", "导航中降低壁纸亮度"),
+        c1.addView(permissionRow(c));
+        /* v1.0.35：昼夜主题固定自动切换（车灯/时段），自定义壁纸页已删除。 */
+        c1.addView(rowToggle(c, 0, "导航时压暗背景", "导航中降低背景亮度"),
                 Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        c1.addView(rowToggle(c, 1, "卡片页显示导航信息", "导航条 · 红绿灯 · 车道 · 路况 · 电子眼"),
+        c1.addView(rowToggle(c, 1, "显示导航 / 巡航信息", "导航条 · 红绿灯 · 车道 · 路况 · 高德实景地图"),
                 Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        c1.addView(rowToggle(c, 2, "信息页显示导航信息", "同上，只影响信息页"),
-                Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        /* v1.0.2 第 6 项：锁定当前主页。开启后左右滑动不再切换主页；
-         * 副文字实时显示当前主页样式，用户仍可从设置里的入口主动更换。 */
-        c1.addView(lockRow(c), Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        c1.addView(link(c, "场景助手", "上车欢迎 · 下班回家…", 1));
-        c1.addView(link(c, "壁纸", "昼夜双槽 · U 盘导入", 2));
+        c1.addView(themeRow(c));
         c1.addView(weatherRow(c));
+        c1.addView(shortcutRow(c));
+
+        /* ---------- 左栏第 2 块：系统自检 ----------
+         * 只列桌面自身能判断的链路：高德 / 天气 / 网络 / 定位 / 飞行日志。 */
+        FrameLayout pHealth = panel(c);
+        LinearLayout cH = Ui.col(c);
+        pHealth.addView(cH, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        left.addView(pHealth, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
+        cH.addView(panelTitle(c, "系统自检"));
+        healthAmap = healthRow(c, cH, "高德导航");
+        healthWeather = healthRow(c, cH, "天气");
+        healthNet = healthRow(c, cH, "网络");
+        healthGps = healthRow(c, cH, "定位");
+        healthLog = healthRow(c, cH, "飞行日志");
+        TextView healthHint = Ui.text(c, "每 30 秒自动巡检，服务重启后会自动重连",
+                11, Palette.TX2, false);
+        healthHint.setAlpha(0.45f);
+        cH.addView(healthHint, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
+                0, 0, 10, 0, 0));
+
+        /* 关于：仅版本号，不再内置更新记录浮层 */
+        FrameLayout p4 = panel(c);
+        LinearLayout c4 = Ui.col(c);
+        p4.addView(c4, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        left.addView(p4, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
+        c4.addView(panelTitle(c, "关于"));
+        c4.addView(prow(c, "版本", "v" + appVersionName() + " (" + appVersionCode() + ")",
+                Palette.TX), Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+
+        /* ================= 右栏：音乐播放控件 / 飞行日志 ================= */
+        ScrollView rs = new ScrollView(c);
+        rs.setVerticalScrollBarEnabled(false);
+        rs.setOverScrollMode(OVER_SCROLL_NEVER);
+        LinearLayout right = Ui.col(c);
+        right.setPadding(0, 0, 0, 18);
+        rs.addView(right, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        wrap.addView(rs, Ui.lpm(0, LayoutParams.MATCH_PARENT, 1.08f, 8, 0, 0, 0));
+
+        /* ================= 右栏第 1 块：音乐播放控件（五档音源 + 飞牛 FN Connect） ================= */
+        FrameLayout pMusic = panel(c);
+        LinearLayout cM = Ui.col(c);
+        pMusic.addView(cM, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        right.addView(pMusic, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
+        cM.addView(panelTitle(c, "音乐播放控件"));
+        cM.addView(fnMusicRow(c));
+        cM.addView(musicControlRow(c));
+        cM.addView(fnDirectRow(c), Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 6, 0, 0));
 
         /* 飞行日志 */
         FrameLayout p2 = panel(c);
         LinearLayout c2 = Ui.col(c);
         p2.addView(c2, new FrameLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        left.addView(p2, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
+        right.addView(p2, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
 
         c2.addView(panelTitle(c, "飞行日志"));
         final FlightLog fl = FlightLog.get(c.getApplicationContext());
@@ -170,7 +188,7 @@ public class SettingsPage extends Page {
                 fl.setLogEnabled(en);
                 logBtn.setText(logLabel(fl));
                 if (listener != null) {
-                    listener.toast(en ? "日志已开启（恢复 U 盘镜像）" : "日志已关闭（停写 + 停镜像）");
+                    listener.toast(en ? "日志已开启" : "日志已关闭");
                 }
             }
         });
@@ -190,7 +208,7 @@ public class SettingsPage extends Page {
         clean.setOnClickListener(new OnClickListener() {
             public void onClick(View v) {
                 fl.cleanNow();
-                if (listener != null) listener.toast("车机与 U 盘日志已清理");
+                if (listener != null) listener.toast("日志已清理");
             }
         });
         logRow.addView(clean);
@@ -199,255 +217,20 @@ public class SettingsPage extends Page {
         logRow.addView(logHint, Ui.lpm(0, LayoutParams.WRAP_CONTENT, 1f, 14, 0, 0, 0));
         c2.addView(logRow, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 10, 0, 0));
 
-        TextView logPath = Ui.text(c, "日志位置：U 盘 / nisalog / log-<日期>.txt（14 天自动清理）",
+        TextView logPath = Ui.text(c, "日志位置：Android/data/" + c.getPackageName()
+                + "/files/nisalog/log-<日期>.txt（14 天自动清理）",
                 11, Palette.TX, false);
         logPath.setAlpha(0.4f);
         logPath.setLineSpacing(0, 1.5f);
         c2.addView(logPath, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 8, 0, 0));
 
-        /* ---------- v2.1.5：系统自检 ----------
-         * 车机上没有 adb、没有 logcat，哪个功能坏了只能靠猜。这一屏把桌面依赖的
-         * 6 个车机服务 + 高德 + 天气 + 网络 + 定位 + 日志一次列清，
-         * 打叉的那一行就是断掉的那条链路。 */
-        FrameLayout pHealth = panel(c);
-        LinearLayout cH = Ui.col(c);
-        pHealth.addView(cH, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        left.addView(pHealth, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
-
-        cH.addView(panelTitle(c, "系统自检"));
-        healthBinder = new TextView[Health.BINDERS.length];
-        for (int i = 0; i < Health.BINDERS.length; i++) {
-            healthBinder[i] = healthRow(c, cH, Health.BINDERS[i].label);
-        }
-        healthAmap = healthRow(c, cH, "高德导航");
-        healthWeather = healthRow(c, cH, "天气");
-        healthNet = healthRow(c, cH, "网络");
-        healthGps = healthRow(c, cH, "定位");
-        healthLog = healthRow(c, cH, "飞行日志");
-
-        TextView healthHint = Ui.text(c, "每 30 秒自动巡检，服务重启后会自动重连",
-                11, Palette.TX2, false);
-        healthHint.setAlpha(0.45f);
-        cH.addView(healthHint, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
-                0, 0, 10, 0, 0));
-
         refreshHealth();
         postDelayed(healthRefresh, 2000);
 
-        /* 原车系统设置 */
-        FrameLayout p3 = panel(c);
-        LinearLayout c3 = Ui.col(c);
-        p3.addView(c3, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-        left.addView(p3, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
-
-        c3.addView(panelTitle(c, "系统设置（原车）"));
-        c3.addView(sys(c, "WLAN / 热点", "Wi-Fi 列表 · TCU 热点", Settings.ACTION_WIFI_SETTINGS));
-        c3.addView(sys(c, "蓝牙", "配对 · 连接/断开", Settings.ACTION_BLUETOOTH_SETTINGS));
-        c3.addView(sys(c, "显示", "亮度 · 自动背光 · 壁纸", Settings.ACTION_DISPLAY_SETTINGS));
-        c3.addView(sys(c, "声音", "5 种音量 · 随速音量", Settings.ACTION_SOUND_SETTINGS));
-        c3.addView(sys(c, "时间", "GPS 自动对时", Settings.ACTION_DATE_SETTINGS));
-        c3.addView(sys(c, "行车视频", "需免责确认", null));
-
-        /* 关于 / 更新记录（v2.0.2）：版本号 + APK 内置 CHANGELOG */
-        FrameLayout p4 = panel(c);
-        LinearLayout c4 = Ui.col(c);
-        p4.addView(c4, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        left.addView(p4, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 14, 0, 0));
-
-        c4.addView(panelTitle(c, "关于"));
-        c4.addView(prow(c, "版本", "v" + appVersionName() + " (" + appVersionCode() + ")",
-                Palette.TX), Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        TextView history = Ui.text(c, "查看更新记录", 14, Palette.TX, true);
-        history.setBackground(Ui.chip());
-        history.setPadding(18, 11, 18, 11);
-        history.setGravity(Gravity.CENTER);
-        history.setOnClickListener(new OnClickListener() {
-            public void onClick(View v) {
-                showChangelog();
-            }
-        });
-        c4.addView(history, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 10, 0, 0));
-        TextView historyHint = Ui.text(c, "更新记录已打包在 APK 内，离线可看",
-                11, Palette.TX, false);
-        historyHint.setAlpha(0.45f);
-        c4.addView(historyHint, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-
-        /* ================= 右栏：颜色自定义 ================= */
-        ScrollView rs = new ScrollView(c);
-        rs.setVerticalScrollBarEnabled(false);
-        rs.setOverScrollMode(OVER_SCROLL_NEVER);
-        LinearLayout right = Ui.col(c);
-        /* v2.5.2：右栏同样留底部呼吸位（色块多时滚到底不贴 Dock）。 */
-        right.setPadding(0, 0, 0, 18);
-        rs.addView(right, new LinearLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        wrap.addView(rs, Ui.lpm(0, LayoutParams.MATCH_PARENT, 1.15f, 8, 0, 0, 0));
-
-        LinearLayout titleRow = Ui.row(c);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        titleRow.addView(Ui.text(c, "颜色自定义", 17, Palette.TX, true));
-        titleRow.addView(Ui.spacer(c));
-        /* v2.5.8：整组恢复默认。原来只有每个色块里的「默认」小点，只能一格一格点回来；
-         * 而且被删掉的两组（页面文字/首页文字）在 prefs 里还留着值，没有这个按钮就再也清不掉。 */
-        TextView resetAll = Ui.text(c, "恢复默认", 12, Palette.TX, false);
-        resetAll.setBackground(Ui.glass(11f, 0x1AFFFFFF, 0x33FFFFFF));
-        resetAll.setPadding(14, 7, 14, 7);
-        resetAll.setOnClickListener(new OnClickListener() {
-            public void onClick(View v) {
-                resetAllColors();
-            }
-        });
-        titleRow.addView(resetAll);
-        right.addView(titleRow, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 0, 0, 4));
-        TextView colorHint = Ui.text(c, "点色块立即生效；右上「恢复默认」清空全部自定义。"
-                + "白天黑夜都看不清时，优先试 白 / 黄 / 天蓝。", 11, Palette.TX, false);
-        colorHint.setAlpha(0.5f);
-        colorHint.setLineSpacing(0, 1.5f);
-        right.addView(colorHint, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 0, 0, 10));
-
-        for (int s = 0; s < SECTIONS.length; s++) {
-            right.addView(colorSection(c, s), Ui.lpm(LayoutParams.MATCH_PARENT,
-                    LayoutParams.WRAP_CONTENT, 0, 0, s == 0 ? 0 : 12, 0, 0));
-        }
     }
 
     private static String logLabel(FlightLog fl) {
         return "飞行日志：" + (fl.isLogEnabled() ? "开" : "关");
-    }
-
-    /* ---------- 颜色分组 ---------- */
-
-    private View colorSection(Context c, final int s) {
-        FrameLayout box = panel(c);
-        LinearLayout col = Ui.col(c);
-        box.addView(col, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-
-        LinearLayout head = Ui.row(c);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(Ui.text(c, SECTION_NAMES[s], 14, Palette.TX, true));
-        head.addView(Ui.spacer(c));
-        TextView hint = Ui.text(c, SECTION_HINTS[s], 11, Palette.TX, false);
-        hint.setAlpha(0.4f);
-        head.addView(hint);
-        col.addView(head, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-
-        LinearLayout pair = Ui.row(c);
-        for (int night = 0; night < 2; night++) {
-            final int which = SECTIONS[s][night];
-            LinearLayout column = Ui.col(c);
-
-            LinearLayout lab = Ui.row(c);
-            lab.setGravity(Gravity.CENTER_VERTICAL);
-            lab.addView(Ui.text(c, night == 0 ? "昼间" : "夜间", 12, Palette.TX, true));
-            curLabel[s][night] = Ui.text(c, "默认", 11, Palette.TX, false);
-            curLabel[s][night].setAlpha(0.55f);
-            lab.addView(curLabel[s][night], Ui.lpm(LayoutParams.WRAP_CONTENT,
-                    LayoutParams.WRAP_CONTENT, 0, 8, 0, 0, 0));
-            column.addView(lab, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-
-            LinearLayout grid = Ui.col(c);
-            dotGrid[s][night] = grid;
-            column.addView(grid, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 8, 0, 0));
-
-            pair.addView(column, Ui.lpm(0, LayoutParams.WRAP_CONTENT, 1f, night == 0 ? 0 : 16, 0, 0, 0));
-        }
-        col.addView(pair, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        return box;
-    }
-
-    /**
-     * v2.5.8：清空**全部 10 个槽位**并立即生效。
-     *
-     * <p>为什么清 10 个而不是界面上剩的 6 个：被删掉的「页面文字」「首页文字」两组
-     * prefs 里仍存着值，`Palette.pageTxt()/homeTxt()` 照旧会读 —— 不清就是"看不见、
-     * 改不回去，还在跟壁纸自适应打架"。
-     */
-    public void resetAllColors() {
-        if (prefs == null) return;
-        int[] zero = new int[10];
-        prefs.setUserColors(zero);
-        Palette.loadUserColors(zero);
-        refreshSwatches();
-        if (listener != null) {
-            listener.onColorsChanged();
-            listener.toast("已恢复默认配色");
-        }
-    }
-
-    /** 重建所有色块网格（也要在外部改色后调用）。 */
-    public void refreshSwatches() {
-        if (prefs == null) return;
-        Context c = getContext();
-        for (int s = 0; s < SECTIONS.length; s++) {
-            for (int night = 0; night < 2; night++) {
-                final int which = SECTIONS[s][night];
-                LinearLayout grid = (LinearLayout) dotGrid[s][night];
-                if (grid == null) continue;
-                grid.removeAllViews();
-                int cur = prefs.getUserColors()[which];
-
-                for (int i = 0; i < SWATCHES.length; i += SW_COLS) {
-                    LinearLayout row = Ui.row(c);
-                    for (int j = 0; j < SW_COLS; j++) {
-                        int idx = i + j;
-                        if (idx >= SWATCHES.length) {
-                            row.addView(Ui.spacer(c), Ui.lpm(0, 1, 1f, j == 0 ? 0 : 6, 0, 0, 0));
-                            continue;
-                        }
-                        row.addView(swatch(c, which, idx, cur),
-                                Ui.lpm(0, SW_SIZE, 1f, j == 0 ? 0 : 6, 0, 0, 0));
-                    }
-                    grid.addView(row, Ui.lpm(LayoutParams.MATCH_PARENT, SW_SIZE,
-                            0, 0, i == 0 ? 0 : 6, 0, 0));
-                }
-                curLabel[s][night].setText(cur == 0 ? "默认"
-                        : String.format("#%06X", cur & 0xFFFFFF));
-            }
-        }
-    }
-
-    private View swatch(Context c, final int which, final int idx, int cur) {
-        int color = SWATCHES[idx];
-        boolean active = (cur == 0 && idx == 0) || (cur != 0 && color == cur);
-
-        View dot = new View(c);
-        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
-        d.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-        if (idx == 0) {
-            d.setColor(0x33888888);
-            d.setStroke(active ? 4 : 2, 0xFF888888);
-        } else {
-            d.setColor(color);
-            d.setStroke(active ? 4 : 1, active ? 0xFFFF9F43 : 0x66000000);
-        }
-        dot.setBackground(d);
-        dot.setOnClickListener(new OnClickListener() {
-            public void onClick(View v) {
-                if (prefs == null) return;
-                int[] colors = prefs.getUserColors();
-                colors[which] = SWATCHES[idx];
-                prefs.setUserColors(colors);
-                Palette.loadUserColors(colors);
-                refreshSwatches();
-                if (listener != null) {
-                    listener.onColorsChanged();
-                    listener.toast(slotName(which) + " → " + SWATCH_NAMES[idx]);
-                }
-            }
-        });
-        return dot;
-    }
-
-    private static String slotName(int which) {
-        for (int s = 0; s < SECTIONS.length; s++) {
-            if (SECTIONS[s][0] == which) return SECTION_NAMES[s] + "·昼间";
-            if (SECTIONS[s][1] == which) return SECTION_NAMES[s] + "·夜间";
-        }
-        return "颜色";
     }
 
     /* ---------- 通用行 ---------- */
@@ -482,28 +265,110 @@ public class SettingsPage extends Page {
         return box;
     }
 
-    /** v1.0.2 第 6 项：「锁定当前主页」行。开关同 rowToggle，但副文字要跟着主页变。 */
-    private View lockRow(Context c) {
+    private void apply(int which, boolean on) {
+        if (prefs == null) return;
+        switch (which) {
+            case 0:
+                prefs.setNavDim(on);
+                break;
+            case 1:
+                prefs.setNavInfoOn(on);
+                if (listener != null) listener.onNavInfoChanged();
+                break;
+        }
+        if (listener != null) {
+            listener.toast("已保存");
+        }
+    }
+
+    /* ---------- 昼夜主题三档 ---------- */
+
+    private TextView[] themeChips;
+
+    /** 与顶栏左上角主题按钮同源的三档切换。 */
+    private View themeRow(final Context c) {
+        LinearLayout col = Ui.col(c);
+        col.setPadding(2, 11, 2, 11);
+        col.addView(Ui.text(c, "昼夜主题", 14, Palette.TX, false));
+        TextView desc = Ui.text(c, "自动（车灯 / 时段）· 白天晴空深蓝 · 夜晚静夜墨蓝",
+                11, Palette.TX, false);
+        desc.setAlpha(0.4f);
+        col.addView(desc, Ui.lpm(LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 0));
+
+        final int[] modes = {Prefs.THEME_AUTO, Prefs.THEME_DAY, Prefs.THEME_NIGHT};
+        final String[] names = {"自动", "白天", "夜晚"};
+        LinearLayout chips = Ui.row(c);
+        themeChips = new TextView[modes.length];
+        for (int i = 0; i < modes.length; i++) {
+            final int mode = modes[i];
+            TextView chip = Ui.text(c, names[i], 13, Palette.TX, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(16, 8, 16, 8);
+            chip.setTag("theme" + mode);
+            chip.setOnClickListener(new OnClickListener() {
+                public void onClick(View v) {
+                    if (prefs == null) return;
+                    prefs.setThemeMode(mode);
+                    refreshThemeChips();
+                    if (listener != null) listener.onThemeModeChanged();
+                }
+            });
+            themeChips[i] = chip;
+            chips.addView(chip, Ui.lpm(90, LayoutParams.WRAP_CONTENT,
+                    0, 0, i == 0 ? 8 : 10, 0, 0));
+        }
+        col.addView(chips, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 10, 0, 0));
+
+        FrameLayout box = Ui.frame(c);
+        box.addView(col, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        View line = new View(c);
+        line.setBackgroundColor(0x12FFFFFF);
+        box.addView(line, Ui.flpm(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM, 0, 0, 0, 0));
+        refreshThemeChips();
+        return box;
+    }
+
+    /** 按当前档位高亮三枚芯片。 */
+    private void refreshThemeChips() {
+        if (themeChips == null || prefs == null) return;
+        int cur = prefs.getThemeMode();
+        for (int i = 0; i < themeChips.length; i++) {
+            boolean on = cur == i;
+            themeChips[i].setTextColor(on ? Palette.ACC : Palette.TX);
+            themeChips[i].setBackground(Ui.glass(13f,
+                    on ? 0x3D4DA3FF : Palette.CHIP_BG,
+                    on ? Palette.ACC : Palette.CHIP_BD));
+        }
+    }
+
+    /* ---------- 权限引导（v1.0.20） ---------- */
+
+    /** 权限设置与引导入口：点开与首次运行相同的权限向导。 */
+    private View permissionRow(final Context c) {
         LinearLayout r = Ui.row(c);
         r.setGravity(Gravity.CENTER_VERTICAL);
         r.setPadding(2, 11, 2, 11);
-
+        r.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                if (listener != null) listener.onOpenPermissionGuide();
+            }
+        });
         LinearLayout texts = Ui.col(c);
-        texts.addView(Ui.text(c, "锁定当前主页", 14, Palette.TX, false));
-        lockDesc = Ui.text(c, "", 11, Palette.TX, false);
-        lockDesc.setAlpha(0.4f);
-        texts.addView(lockDesc, Ui.lpm(LayoutParams.WRAP_CONTENT,
+        texts.addView(Ui.text(c, "权限设置与引导", 14, Palette.TX, false));
+        permDesc = Ui.text(c, "", 11, Palette.TX, false);
+        permDesc.setAlpha(0.4f);
+        permDesc.setSingleLine(true);
+        permDesc.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(permDesc, Ui.lpm(LayoutParams.WRAP_CONTENT,
                 LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 0));
         r.addView(texts, Ui.lp(0, LayoutParams.WRAP_CONTENT, 1f));
 
-        switches[3] = toggle(c, false, new OnClickListener() {
-            public void onClick(View v) {
-                boolean on = !toggleOn(v);
-                setToggleState(v, on);
-                apply(3, on);
-            }
-        });
-        r.addView(switches[3], Ui.lp(46, 26));
+        TextView arrow = Ui.text(c, "去开启 ›", 13, Palette.TX, false);
+        arrow.setAlpha(0.55f);
+        r.addView(arrow);
 
         FrameLayout box = Ui.frame(c);
         box.addView(r, new FrameLayout.LayoutParams(
@@ -514,38 +379,17 @@ public class SettingsPage extends Page {
         return box;
     }
 
-    /** 由 Activity 在 bind 与主页切换时喂当前主页名。 */
-    public void refreshHomeLock(int homePageIndex) {
-        if (prefs != null) setToggleState(switches[3], prefs.getHomeLock());
-        if (lockDesc != null) {
-            lockDesc.setText("当前：" + (homePageIndex == 0 ? "卡片式"
-                    : homePageIndex == 1 ? "信息式" : "极简模式"));
-        }
-    }
-
-    private void apply(int which, boolean on) {
-        if (prefs == null) return;
-        switch (which) {
-            case 0:
-                prefs.setNavDim(on);
-                break;
-            case 1:
-                prefs.setNavInfoOn(0, on);
-                if (listener != null) listener.onNavInfoChanged();
-                break;
-            case 2:
-                prefs.setNavInfoOn(1, on);
-                if (listener != null) listener.onNavInfoChanged();
-                break;
-            case 3:
-                /* v1.0.2 第 6 项：锁定当前主页。重启保留由 Prefs 落盘保证。 */
-                prefs.setHomeLock(on);
-                if (listener != null) listener.onHomeLockChanged();
-                break;
-        }
-        if (listener != null) {
-            listener.toast("已保存");
-        }
+    /** 权限行副标题（由 Activity 的 refresh 喂）：通知使用权 / 定位 / 默认桌面状态。 */
+    public void refreshPermStatus() {
+        if (permDesc == null) return;
+        Context c = getContext();
+        boolean notif = FnMusicBridge.isAuthorized(c);
+        boolean loc = c.checkPermission(android.Manifest.permission.ACCESS_FINE_LOCATION,
+                android.os.Process.myPid(), android.os.Process.myUid())
+                == PackageManager.PERMISSION_GRANTED;
+        String s = "通知使用权 " + (notif ? "已开启" : "未开启")
+                + " · 定位 " + (loc ? "已开启" : "未开启");
+        if (!s.equals(permDesc.getText().toString())) permDesc.setText(s);
     }
 
     /* ---------- 天气 ---------- */
@@ -590,6 +434,13 @@ public class SettingsPage extends Page {
         if (weaDesc != null && s != null) weaDesc.setText(s);
     }
 
+    /** 音乐控件连接状态（由 Activity 的 refresh 喂，仅设置页可见时调用）。 */
+    public void refreshFnStatus() {
+        if (fnStatus == null) return;
+        String s = FnMusicBridge.status(getContext());
+        if (!s.equals(fnStatus.getText().toString())) fnStatus.setText(s);
+    }
+
     /** 城市选择浮层（内嵌 View，车机上 PopupWindow / Dialog 会渲染成黑块）。 */
     private void showCityPicker() {
         if (cityOverlay != null) {
@@ -625,18 +476,6 @@ public class SettingsPage extends Page {
             }
         });
         head.addView(refresh);
-
-        /* 车机是定向流量（只有白名单应用能上网），天气不通时先跑这个看断在哪一层 */
-        TextView diag = Ui.text(c, "网络诊断", 14, Palette.TX, false);
-        diag.setBackground(Ui.glass(12f, 0x0FFFFFFF, 0x28FFFFFF));
-        diag.setPadding(18, 10, 18, 10);
-        diag.setOnClickListener(new OnClickListener() {
-            public void onClick(View v) {
-                showNetDiag();
-            }
-        });
-        head.addView(diag, Ui.lpm(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
-                0, 12, 0, 0, 0));
 
         TextView close = Ui.text(c, "关闭", 14, Palette.TX, false);
         close.setBackground(Ui.glass(12f, 0x0FFFFFFF, 0x28FFFFFF));
@@ -683,7 +522,7 @@ public class SettingsPage extends Page {
         refreshCityChips();
     }
 
-    /* ---------- 关于 / 更新记录（v2.0.2） ---------- */
+    /* ---------- 关于 ---------- */
 
     private String appVersionName() {
         try {
@@ -703,165 +542,6 @@ public class SettingsPage extends Page {
         } catch (Throwable t) {
             return -1;
         }
-    }
-
-    /**
-     * 设置页「查看更新记录」：浮层 + 滚动显示 APK 内置的 CHANGELOG。
-     *
-     * <p><b>v2.7.8：改成每次打开都重建、关闭就移除。</b>
-     * 原来复用 {@code changelogOverlay} 实例（存在就 setVisibility(VISIBLE)），
-     * 实测在 Activity 被重建后旧实例还挂在已销毁的视图树上，复用它就是 0×0 / 隐藏状态，
-     * 用户看到的就是「点了没反应、里面空白」。重建一次的成本可以忽略。
-     */
-    private void showChangelog() {
-        dismissChangelog();
-        Context c = getContext();
-        FrameLayout scrim = Ui.frame(c);
-        /* v2.7.13：90% → 98%。原来底下的设置页还能透出来，跟正文抢视线；
-         * 更新记录是"要读"的内容，给一块干净的底比透出壁纸重要。 */
-        scrim.setBackgroundColor(0xFA05070A);
-        scrim.setClickable(true);
-
-        LinearLayout col = Ui.col(c);
-        col.setPadding(36, 30, 36, 30);
-        scrim.addView(col, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-
-        LinearLayout head = Ui.row(c);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(Ui.text(c, "更新记录", 20, Palette.TX, true));
-        TextView ver = Ui.text(c, "v" + appVersionName() + " (" + appVersionCode() + ")",
-                12, Palette.TX, false);
-        ver.setAlpha(0.55f);
-        head.addView(ver, Ui.lpm(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
-                0, 12, 0, 0, 0));
-        head.addView(Ui.spacer(c));
-
-        TextView close = Ui.text(c, "关闭", 14, Palette.TX, false);
-        close.setBackground(Ui.glass(12f, 0x0FFFFFFF, 0x28FFFFFF));
-        close.setPadding(18, 10, 18, 10);
-        close.setOnClickListener(new OnClickListener() {
-            public void onClick(View v) {
-                dismissChangelog();
-            }
-        });
-        head.addView(close);
-        col.addView(head, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-
-        ScrollView sv = new ScrollView(c);
-        sv.setVerticalScrollBarEnabled(false);
-        TextView text = Ui.text(c, readChangelog(), 13, Palette.TX, false);
-        text.setLineSpacing(0, 1.45f);
-        sv.addView(text, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        col.addView(sv, Ui.lpm(LayoutParams.MATCH_PARENT, 0, 1f, 0, 14, 0, 0));
-
-        ViewGroup root = (host != null && host.overlayHost() != null)
-                ? host.overlayHost() : this;
-        root.addView(scrim, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-        scrim.bringToFront();       // 压在顶栏 / Dock 之上
-        changelogOverlay = scrim;
-    }
-
-    /** 关掉并**从视图树里移除**更新记录浮层（不留隐藏实例，避免下次复用到失效的视图）。 */
-    private void dismissChangelog() {
-        if (changelogOverlay == null) return;
-        ViewParent pr = changelogOverlay.getParent();
-        if (pr instanceof ViewGroup) ((ViewGroup) pr).removeView(changelogOverlay);
-        changelogOverlay = null;
-    }
-
-    /** v2.7.5：调试用 —— 直接打开「更新记录」浮层（手机点击被系统吞掉）。 */
-    public void showChangelogForDebug() {
-        post(new Runnable() {
-            public void run() {
-                showChangelog();
-            }
-        });
-    }
-
-    /** 读取构建时打进 assets 的 changelog.txt；去掉 Markdown 标记便于车机阅读。 */
-    private String readChangelog() {
-        try {
-            InputStream in = getContext().getAssets().open("changelog.txt");
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-            in.close();
-            String s = new String(bo.toByteArray(), "UTF-8");
-            s = s.replace("**", "").replace("`", "").replace("\r", "");
-            s = s.replaceAll("(?m)^#{1,6}\\s*", "");
-            s = s.replaceAll("(?m)^>\\s?", "");
-            /* v2.7.13：Markdown 表格在车机上是一屏管道符（| # | 原因 | 证据 |），
-             * 没法读。把分隔行整行删掉，数据行拆成「甲 · 乙 · 丙」，
-             * 其余水平线也去掉 —— 只保留文字本身。 */
-            s = s.replaceAll("(?m)^\\|?[\\s:|-]{6,}\\|?$", "");
-            StringBuilder sb = new StringBuilder();
-            for (String line : s.split("\n")) {
-                String t = line.trim();
-                if (t.startsWith("|") && t.endsWith("|") && t.length() > 2) {
-                    String[] cells = t.substring(1, t.length() - 1).split("\\|");
-                    StringBuilder row = new StringBuilder();
-                    for (String cell : cells) {
-                        String v = cell.trim();
-                        if (v.length() == 0) continue;
-                        if (row.length() > 0) row.append(" · ");
-                        row.append(v);
-                    }
-                    if (row.length() > 0) {
-                        sb.append("· ").append(row).append('\n');
-                        continue;
-                    }
-                }
-                if (t.matches("^-{3,}$")) continue;          // 水平线
-                sb.append(line).append('\n');
-            }
-            s = sb.toString().replaceAll("\n{3,}", "\n\n");
-            /* v2.7.4：4 个版本的小节比原来长，上限从 3 万提到 6 万字符。 */
-            if (s.length() > 60000) {
-                s = s.substring(0, 60000) + "\n\n…（更早记录见仓库 CHANGELOG.md）";
-            }
-            s = s.trim();
-            if (s.length() < 20) {
-                return "更新记录为空。\n\n说明：构建时没能读到仓库的 CHANGELOG.md，"
-                        + "请重新构建一次（build.ps1 会把最近 4 个版本打进 APK）。";
-            }
-            return s;
-        } catch (Throwable t) {
-            return "暂无更新记录（构建时未打包 CHANGELOG）。\n\n"
-                    + "技术原因：" + t.getClass().getSimpleName();
-        }
-    }
-
-    /* ---------- 网络诊断 ---------- */
-
-    private NetDiagOverlay diagOverlay;
-
-    /**
-     * 车机 TCU 是定向流量（只有白名单应用能上网），天气不通时靠这页判断
-     * 是"按应用拦"还是"按域名拦"、断在哪一层。结果也会写进飞行日志。
-     */
-    private void showNetDiag() {
-        if (diagOverlay != null) {
-            diagOverlay.setVisibility(VISIBLE);
-            return;
-        }
-        diagOverlay = new NetDiagOverlay(getContext(), new NetDiagOverlay.Listener() {
-            public void onClose() {
-                if (diagOverlay == null) return;
-                ViewGroup p = (ViewGroup) diagOverlay.getParent();
-                if (p != null) p.removeView(diagOverlay);
-                diagOverlay = null;
-            }
-
-            public void onToast(String msg) {
-                if (listener != null) listener.toast(msg);
-            }
-        });
-        addView(diagOverlay, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
     }
 
     private View cityChip(final Context c, final String[] item) {
@@ -911,34 +591,6 @@ public class SettingsPage extends Page {
         }
     }
 
-    private View link(Context c, String key, String desc, final int which) {
-        LinearLayout r = Ui.row(c);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(2, 11, 2, 11);
-        r.setOnClickListener(new OnClickListener() {
-            public void onClick(View v) {
-                if (listener != null) listener.onOpenPage(which);
-            }
-        });
-        LinearLayout texts = Ui.col(c);
-        texts.addView(Ui.text(c, key, 14, Palette.TX, false));
-        TextView d = Ui.text(c, desc, 11, Palette.TX, false);
-        d.setAlpha(0.4f);
-        texts.addView(d, Ui.lpm(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 0));
-        r.addView(texts, Ui.lp(0, LayoutParams.WRAP_CONTENT, 1f));
-        TextView arrow = Ui.text(c, "›", 18, Palette.TX, false);
-        arrow.setAlpha(0.35f);
-        r.addView(arrow);
-
-        FrameLayout box = Ui.frame(c);
-        box.addView(r, new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        View line = new View(c);
-        line.setBackgroundColor(0x12FFFFFF);
-        box.addView(line, Ui.flpm(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM, 0, 0, 0, 0));
-        return box;
-    }
-
     /* ---------------- v2.1.5：系统自检 ---------------- */
 
     /** 一行「名称 …… 状态」，返回右侧状态 TextView 供刷新。 */
@@ -973,15 +625,8 @@ public class SettingsPage extends Page {
     /** 现场探一次并刷新全部行。不缓存结果——点开看到的必须是此刻的状态。 */
     private void refreshHealth() {
         Context c = getContext();
-        if (c == null || healthBinder == null) return;
+        if (c == null) return;
         DataHub hub = DataHub.get(c);
-
-        Health.Item[] items = hub.healthSnapshot();
-        for (int i = 0; i < items.length && i < healthBinder.length; i++) {
-            Health.Item it = items[i];
-            setHealth(healthBinder[i], it.stateText(),
-                    it.ok() ? Palette.GRN : it.core ? Palette.RED : Palette.AMB);
-        }
 
         /* 高德：装没装 + 最近一帧导航数据多久以前 */
         if (!pkgInstalled(c, "com.autonavi.amapauto")) {
@@ -1026,30 +671,27 @@ public class SettingsPage extends Page {
                 logOn ? Palette.GRN : Palette.TX2);
     }
 
-    private View sys(Context c, String key, String desc, final String action) {
+    /** 飞牛音乐播放控件（单一方案）：显示官方 App 与通知读取授权状态。 */
+    private View fnMusicRow(final Context c) {
         LinearLayout r = Ui.row(c);
         r.setGravity(Gravity.CENTER_VERTICAL);
         r.setPadding(2, 11, 2, 11);
         r.setOnClickListener(new OnClickListener() {
             public void onClick(View v) {
-                if (action == null) {
-                    if (listener != null) listener.toast("行车视频需在系统设置里确认免责");
+                if (FnMusicBridge.installedPackage(c) == null) {
+                    if (listener != null) listener.toast("未检测到"
+                            + FnMusicBridge.sourceShort(c) + "，请先安装官方版");
                     return;
                 }
-                try {
-                    Intent i = new Intent(action);
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    getContext().startActivity(i);
-                } catch (Throwable t) {
-                    if (listener != null) listener.toast("本机没有这个设置页");
-                }
+                FnMusicBridge.openNotificationSettings(c);
             }
         });
         LinearLayout texts = Ui.col(c);
-        texts.addView(Ui.text(c, key, 14, Palette.TX, false));
-        TextView d = Ui.text(c, desc, 11, Palette.TX, false);
+        texts.addView(Ui.text(c, FnMusicBridge.sourceName(c) + " · 通知读取授权", 14, Palette.TX, false));
+        TextView d = Ui.text(c, FnMusicBridge.status(c), 11, Palette.TX, false);
         d.setAlpha(0.4f);
         texts.addView(d, Ui.lpm(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 0));
+        fnStatus = d;
         r.addView(texts, Ui.lp(0, LayoutParams.WRAP_CONTENT, 1f));
         TextView arrow = Ui.text(c, "›", 18, Palette.TX, false);
         arrow.setAlpha(0.35f);
@@ -1064,15 +706,311 @@ public class SettingsPage extends Page {
         return box;
     }
 
-    /** 离开页面时收起浮层（城市选择 / 网络诊断）。 */
-    public void dismissOverlays() {
-        dismissChangelog();
-        if (cityOverlay != null) cityOverlay.setVisibility(GONE);
-        if (diagOverlay != null) {
-            ViewGroup p = (ViewGroup) diagOverlay.getParent();
-            if (p != null) p.removeView(diagOverlay);
-            diagOverlay = null;
+    /** v1.0.36：五档音源切换入口（主页 / 极简播放控件右上角亦可切换）。 */
+    private View musicControlRow(final Context c) {
+        LinearLayout col = Ui.col(c);
+        col.setPadding(2, 16, 2, 16);
+        LinearLayout head = Ui.row(c);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(Ui.text(c, "当前音源", 14, Palette.TX, true));
+        TextView hint = Ui.text(c, "五档切换 · 播放控件右上角同步", 11, Palette.TX, false);
+        hint.setAlpha(0.4f);
+        head.addView(hint, Ui.lpm(0, LayoutParams.WRAP_CONTENT, 1f, 10, 0, 0, 0));
+        col.addView(head);
+
+        musicSrcLabel = Ui.text(c, FnMusicBridge.sourceName(getContext()), 17, Palette.ACC, true);
+        col.addView(musicSrcLabel, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 12, 0, 4));
+        musicSrcStatus = Ui.text(c, FnMusicBridge.status(getContext()), 11, Palette.TX, false);
+        musicSrcStatus.setAlpha(0.55f);
+        col.addView(musicSrcStatus, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 0, 0, 12));
+
+        TextView pick = Ui.text(c, "切换音源 ▾", 14, Palette.ACC, true);
+        pick.setGravity(Gravity.CENTER);
+        pick.setBackground(Ui.chip());
+        pick.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                MusicSourcePicker.show(c,
+                        FnMusicBridge.currentSource(c),
+                        new MusicSourcePicker.Listener() {
+                            public void onSelect(int mode) {
+                                DataHub.get(c).selectMusicSource(mode);
+                                refreshMusicSource();
+                                if (listener != null) {
+                                    listener.toast("已切换为" + FnMusicBridge.sourceName(c));
+                                }
+                            }
+                        });
+            }
+        });
+        col.addView(pick, Ui.lp(LayoutParams.MATCH_PARENT, 48));
+
+        FrameLayout box = Ui.frame(c);
+        box.addView(col, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        View line = new View(c);
+        line.setBackgroundColor(0x12FFFFFF);
+        box.addView(line, Ui.flpm(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM, 0, 0, 0, 0));
+        return box;
+    }
+
+    /** v1.0.39：音乐账号登录（与官方 App 三项对齐：FN ID / 音乐账号 / 密码）。 */
+    private View fnDirectRow(final Context c) {
+        final FnDirectConfig cfg = new FnDirectConfig(c);
+        LinearLayout col = Ui.col(c);
+        col.setPadding(2, 16, 2, 16);
+        col.addView(Ui.text(c, "音乐账号（FN Connect）", 15, Palette.TX, true));
+        TextView sub = Ui.text(c, "与飞牛音乐 App 一致：FN ID · 音乐账号 · 密码", 11, Palette.TX, false);
+        sub.setAlpha(0.45f);
+        col.addView(sub, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, 0, 0, 4, 0, 12));
+
+        String initial = cfg.mode() == FnDirectConfig.MODE_FNID
+                ? cfg.fnId() : cfg.base();
+        final EditText endpoint = directInput(c, initial,
+                "FN ID 或 NAS 地址", false);
+        final EditText user = directInput(c, cfg.user(), "音乐账号", false);
+        final EditText pwd = directInput(c, "", cfg.hasSavedPassword()
+                ? "密码（已保存，留空沿用）" : "密码", true);
+        col.addView(endpoint, Ui.lpm(LayoutParams.MATCH_PARENT, 50, 0, 0, 0, 0, 12));
+        col.addView(user, Ui.lpm(LayoutParams.MATCH_PARENT, 50, 0, 0, 0, 0, 12));
+        col.addView(pwd, Ui.lpm(LayoutParams.MATCH_PARENT, 50, 0, 0, 0, 0, 4));
+
+        final TextView pwdHint = Ui.text(c, "", 11, Palette.TX, false);
+        pwdHint.setAlpha(0.45f);
+        pwdHint.setText(cfg.hasSavedPassword()
+                ? "密码已保存（仅摘要，明文不落盘）· 留空沿用，开机自动登录播放"
+                : "登录成功后保存密码摘要，下次开机自动连接并直接播放");
+        col.addView(pwdHint, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 4));
+
+        final CheckBox remember = new CheckBox(c);
+        remember.setText("保存密码并自动连接播放");
+        remember.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 13);
+        remember.setTextColor(Palette.TX);
+        remember.setChecked(cfg.rememberPassword());
+        col.addView(remember, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 0, 0, 0));
+
+        final LinearLayout adv = Ui.col(c);
+        final EditText access = directInput(c, cfg.accessCode(),
+                "访问码（仅 FN Connect 开启访问码时填）", false);
+        adv.addView(access, Ui.lpm(LayoutParams.MATCH_PARENT, 48, 0, 0, 10, 0, 0));
+        adv.setVisibility(GONE);
+
+        final TextView more = Ui.text(c, "高级选项（访问码）▾", 12, Palette.TX, false);
+        more.setAlpha(0.6f);
+        col.addView(more, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 12, 0, 0));
+        more.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                boolean open = adv.getVisibility() != VISIBLE;
+                adv.setVisibility(open ? VISIBLE : GONE);
+                more.setText(open ? "收起高级选项 ▴" : "高级选项（访问码）▾");
+            }
+        });
+        col.addView(adv, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 0, 0, 0));
+
+        TextView save = Ui.text(c, "登录并保存", 15, Palette.ACC, true);
+        save.setGravity(Gravity.CENTER);
+        save.setBackground(Ui.chip());
+        col.addView(save, Ui.lpm(LayoutParams.MATCH_PARENT, 48, 0, 0, 12, 0, 0));
+
+        TextView note = Ui.text(c,
+                "自动探测可用线路（强制 HTTPS 安全连接），登录后播放服务端「漫游」随机列表并同步歌词。"
+                + "明文密码不落盘、不写日志。",
+                11, Palette.TX, false);
+        note.setAlpha(0.5f);
+        note.setLineSpacing(0, 1.4f);
+        col.addView(note, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 10, 0, 0));
+
+        /* v1.0.39：车机 ROM 可能未启用输入法，给一键入口避免输入框不可用却无解。 */
+        TextView imeHelp = Ui.text(c, "无法输入？开启系统输入法 ›", 11, Palette.ACC, false);
+        imeHelp.setAlpha(0.75f);
+        col.addView(imeHelp, Ui.lpm(LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT, 0, 0, 4, 0, 0));
+        imeHelp.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    c.startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
+                } catch (Throwable t) {
+                    if (listener != null) listener.toast("无法打开系统输入法设置");
+                }
+            }
+        });
+
+        save.setOnClickListener(new OnClickListener() {
+            public void onClick(View v) {
+                final String ep = endpoint.getText().toString().trim();
+                final String u = user.getText().toString().trim();
+                final String p = pwd.getText().toString();
+                final String acc = access.getText().toString().trim();
+                final boolean keep = remember.isChecked();
+                save.setEnabled(false);
+                new Thread(new Runnable() {
+                    public void run() {
+                        final String result = FnDirectClient.testConnection(
+                                c, ep, u, p, acc);
+                        new Handler(Looper.getMainLooper()).post(new Runnable() {
+                            public void run() {
+                                save.setEnabled(true);
+                                if (result.startsWith("连接成功")) {
+                                    if (FnDirectClient.isFnIdInput(ep)) {
+                                        cfg.setMode(FnDirectConfig.MODE_FNID);
+                                        cfg.setFnId(ep);
+                                    } else {
+                                        cfg.setMode(FnDirectConfig.MODE_MANUAL);
+                                        cfg.setBase(ep);
+                                        cfg.setRelay(false);
+                                    }
+                                    cfg.setAccessCode(acc);
+                                    cfg.setRememberPassword(keep);
+                                    cfg.setUser(u);
+                                    if (keep && p.length() > 0) cfg.setPassword(p);
+                                    pwd.setText("");
+                                    pwd.setHint(keep && cfg.hasSavedPassword()
+                                            ? "密码（已保存，留空沿用）" : "密码");
+                                    pwdHint.setText(keep && cfg.hasSavedPassword()
+                                            ? "密码已保存（仅摘要，明文不落盘）· 留空沿用，开机自动登录播放"
+                                            : "未保存密码 · 下次启动需重新登录");
+                                    refreshMusicSource();
+                                    /* 登录即切到「直连飞牛」并立刻启动漫游播放，无需再来回切换。 */
+                                    DataHub.get(c).selectMusicSource(Prefs.MUSIC_SRC_DIRECT);
+                                }
+                                if (listener != null) listener.toast(result);
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+
+        FrameLayout box = Ui.frame(c);
+        box.addView(col, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        View line = new View(c);
+        line.setBackgroundColor(0x12FFFFFF);
+        box.addView(line, Ui.flpm(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM, 0, 0, 0, 0));
+        return box;
+    }
+
+    /**
+     * v1.0.39：登录表单输入框。车机 8.1 上点击 EditText 不一定自动弹出软键盘，
+     * 这里显式申请焦点并调用 IME；若系统未启用输入法则给出明确引导。
+     */
+    private static EditText directInput(Context c, String value, String hint, boolean password) {
+        final EditText e = new EditText(c);
+        e.setText(value == null ? "" : value);
+        e.setHint(hint);
+        e.setHintTextColor(0x66FFFFFF);
+        e.setTextColor(Palette.TX);
+        e.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 14);
+        e.setSingleLine(true);
+        e.setFocusable(true);
+        e.setFocusableInTouchMode(true);
+        e.setClickable(true);
+        e.setPadding(16, 8, 16, 8);
+        e.setInputType(password
+                ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                : InputType.TYPE_CLASS_TEXT);
+        e.setBackground(Ui.glass(12f, 0x18FFFFFF, 0x22FFFFFF));
+        e.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getAction() == MotionEvent.ACTION_UP) showIme(e);
+                return false;
+            }
+        });
+        e.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            public void onFocusChange(View v, boolean focused) {
+                if (focused) showIme(e);
+            }
+        });
+        return e;
+    }
+
+    private static final long IME_HINT_INTERVAL = 8000L;
+    private static long lastImeHintAt;
+
+    /** 显式唤起软键盘；系统没有可用输入法时提示用户先去启用。 */
+    private static void showIme(final EditText e) {
+        final Context c = e.getContext();
+        final InputMethodManager imm = (InputMethodManager) c
+                .getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm == null) return;
+        java.util.List<InputMethodInfo> imes = imm.getEnabledInputMethodList();
+        if (imes == null || imes.isEmpty()) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastImeHintAt > IME_HINT_INTERVAL) {
+                lastImeHintAt = now;
+                Toast.makeText(c, "系统未启用输入法，请点表单下方「开启系统输入法」",
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
         }
+        e.requestFocus();
+        imm.showSoftInput(e, InputMethodManager.SHOW_FORCED);
+        /* 车机首次获焦常和窗口聚焦竞争，延迟补一次，确保键盘稳定弹出。 */
+        e.postDelayed(new Runnable() {
+            public void run() {
+                if (e.isFocused()) imm.showSoftInput(e, InputMethodManager.SHOW_IMPLICIT);
+            }
+        }, 150);
+    }
+
+    private void refreshMusicSource() {
+        if (musicSrcLabel != null) {
+            musicSrcLabel.setText(FnMusicBridge.sourceName(getContext()));
+        }
+        if (musicSrcStatus != null) {
+            musicSrcStatus.setText(FnMusicBridge.status(getContext()));
+        }
+    }
+
+    /** 主页 1 行 2 列自定义快捷方式：点槽位直接进应用选择器（长按卡片亦可）。 */
+    private View shortcutRow(final Context c) {
+        LinearLayout col = Ui.col(c);
+        col.setPadding(2, 11, 2, 11);
+        col.addView(Ui.text(c, "主页快捷方式（" + Prefs.HOME_SHORTCUT_COUNT + " 个）",
+                14, Palette.TX, false));
+        TextView d = Ui.text(c, "1 行 4 列小图标 · 仅主页显示 · 点击选择应用 · 长按卡片亦可更换",
+                11, Palette.TX, false);
+        d.setAlpha(0.4f);
+        col.addView(d, Ui.lpm(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, 0, 0, 2, 0, 0));
+
+        for (int row = 0; row < 1; row++) {
+            LinearLayout chips = Ui.row(c);
+            for (int colI = 0; colI < Prefs.HOME_SHORTCUT_COUNT; colI++) {
+                final int slot = row * Prefs.HOME_SHORTCUT_COUNT + colI;
+                TextView chip = Ui.text(c, "第 " + (slot + 1) + " 格 ›", 12, Palette.TX, true);
+                chip.setBackground(Ui.chip());
+                chip.setGravity(Gravity.CENTER);
+                chip.setPadding(8, 8, 8, 8);
+                chip.setOnClickListener(new OnClickListener() {
+                    public void onClick(View v) {
+                        if (listener != null) listener.onPickShortcut(slot);
+                    }
+                });
+                chips.addView(chip, Ui.lpm(0, LayoutParams.WRAP_CONTENT, 1f,
+                        0, 0, colI == 0 ? 0 : 6, 0));
+            }
+            col.addView(chips, Ui.lpm(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
+                    0, row == 0 ? 8 : 6, 0, 0, 0));
+        }
+
+        FrameLayout box = Ui.frame(c);
+        box.addView(col, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        View line = new View(c);
+        line.setBackgroundColor(0x12FFFFFF);
+        box.addView(line, Ui.flpm(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM, 0, 0, 0, 0));
+        return box;
+    }
+
+    /** 离开页面时收起城市选择浮层。 */
+    public void dismissOverlays() {
+        if (cityOverlay != null) cityOverlay.setVisibility(GONE);
     }
 
     public void setListener(Listener l) {
@@ -1082,10 +1020,9 @@ public class SettingsPage extends Page {
     public void bind(Prefs p) {
         prefs = p;
         setToggleState(switches[0], p.getNavDim());
-        setToggleState(switches[1], p.getNavInfoOn(0));
-        setToggleState(switches[2], p.getNavInfoOn(1));
-        setToggleState(switches[3], p.getHomeLock());
-        refreshSwatches();
+        setToggleState(switches[1], p.getNavInfoOn());
+        refreshThemeChips();
         refreshCityChips();
+        refreshMusicSource();
     }
 }

@@ -59,7 +59,7 @@ public final class ConnectivityProvider {
     }
 
     public void start() {
-        ctx = VehicleProvider.AppCtx.get();
+        ctx = hub.getContext();
         if (ctx == null) return;
         try {
             wifi = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);

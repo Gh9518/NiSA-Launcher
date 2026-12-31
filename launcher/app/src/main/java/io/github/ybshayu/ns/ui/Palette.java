@@ -27,6 +27,12 @@ public final class Palette {
     public static final int AMB = 0xFFFFB13D;   // 琥珀（提醒）
     public static final int LYRIC = 0xFF9FD0FF; // 歌词蓝
 
+    /* ---------- v1.0.47 车道辨识色 ----------
+     * 普通车道用冷灰蓝、推荐/导航建议车道用高亮琥珀金：
+     * 明度与色相双重拉开，且与红灯红、绿灯绿、强调蓝均不混淆。 */
+    public static final int LANE_NORMAL = 0xFF6E7F96;
+    public static final int LANE_ADV = 0xFFFFD54A;
+
     /* ---------- 质感 ---------- */
     /** 卡片：圆角 22dp，填充 #850D1018，1dp 描边 #21FFFFFF */
     public static final int CARD_BG = 0x850D1018;
@@ -134,7 +140,7 @@ public final class Palette {
 
     /** 普通车道箭头色。 */
     public static int laneColor() {
-        return laneColor(night(), TX);
+        return laneColor(night(), LANE_NORMAL);
     }
 
     public static int laneColor(boolean night, int defaultColor) {
@@ -144,7 +150,7 @@ public final class Palette {
 
     /** 推荐车道箭头色。 */
     public static int laneAdvColor() {
-        return laneAdvColor(night(), ACC);
+        return laneAdvColor(night(), LANE_ADV);
     }
 
     public static int laneAdvColor(boolean night, int defaultColor) {

@@ -38,7 +38,7 @@ public final class ThemeState {
     }
 
     /** v3.1.0: manual toggle from the home brand button; sticks until the
-     *  real day/night signal changes (SettingsProvider dedups by lastIndex). */
+     *  real day/night signal changes (settings/time fallback drives it now). */
     public static void toggleNight() {
         setNight(!sNight);
     }

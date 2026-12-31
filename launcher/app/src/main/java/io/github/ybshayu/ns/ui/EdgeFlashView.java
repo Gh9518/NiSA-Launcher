@@ -20,7 +20,7 @@ import android.view.View;
  *
  * <p>{@link #flash()} 亮 300ms / 灭 300ms，共 5 个亮相（约 3 秒）后淡出并隐藏。
  * 昼夜同用红色；只有亮/灭切换那一帧重绘（每秒 2~3 次），性能开销可忽略。
- * 触发限流（60 秒一次）在 ScenarioEngine，本类只负责画。
+ * 触发限流（60 秒一次）在桌面主循环，本类只负责画。
  */
 public class EdgeFlashView extends View {
 

@@ -10,7 +10,6 @@ import android.view.View;
 
 import io.github.ybshayu.ns.data.DataHub;
 import io.github.ybshayu.ns.data.TrafficSignal;
-import io.github.ybshayu.ns.preview.TrafficReplay;
 import io.github.ybshayu.ns.ui.Palette;
 
 public class TrafficSignalStrip extends View {
@@ -41,25 +40,45 @@ public class TrafficSignalStrip extends View {
     }
 
     public void update(DataHub hub) {
-        TrafficSignal[] preview = TrafficReplay.signalSnapshot(hub);
-        if (preview != null) {
-            DataHub.Guide guide = hub.guide;
-            int icon = guide.newIcon >= 0 ? guide.newIcon : guide.icon;
-            setSignals(preview, hub.navigating()
-                    ? TrafficSignal.navigationDirection(icon) : TrafficSignal.UNKNOWN);
-            return;
-        }
         synchronized (hub.tl) {
-            if (!hub.tlVisible()) {
-                hide();
-                return;
-            }
             DataHub.Guide guide = hub.guide;
             int icon = guide.newIcon >= 0 ? guide.newIcon : guide.icon;
             int direction = hub.navigating() && guide.icon != 15
                     ? TrafficSignal.navigationDirection(icon) : TrafficSignal.UNKNOWN;
+            /* v1.0.26：多方向快照（巡航/定制高德）优先于单灯 60073。 */
+            if (hub.tlMultiVisible()) {
+                DataHub.MultiLight[] ml = hub.tl.multi;
+                long el = Math.max(0L, android.os.SystemClock.elapsedRealtime() - hub.tl.multiAt) / 1000L;
+                TrafficSignal[] arr = new TrafficSignal[ml == null ? 0 : ml.length];
+                int n = 0;
+                for (int i = 0; ml != null && i < ml.length; i++) {
+                    DataHub.MultiLight l = ml[i];
+                    if (l == null) continue;
+                    int sec;
+                    if (l.baseSec > 0) {
+                        sec = (int) (l.baseSec - el);
+                        if (sec <= 0) continue;          // 这一盏的相位已经走完
+                    } else {
+                        sec = -1;                        // 只带灯色
+                    }
+                    arr[n++] = new TrafficSignal(l.direction, l.status, sec);
+                }
+                if (n > 0) {
+                    TrafficSignal[] out = new TrafficSignal[n];
+                    System.arraycopy(arr, 0, out, 0, n);
+                    setSignals(out, direction);
+                    return;
+                }
+                /* v1.0.32：多方向帧全归零/未解析出有效灯时，不直接 hide() 吞掉
+                 * 同时到达的标准 60073 单灯，继续走下面的单灯判据。 */
+            }
+            if (!hub.tlVisible()) {
+                hide();
+                return;
+            }
+            int sec = hub.tl.leftNow();
             setSignals(new TrafficSignal[]{new TrafficSignal(TrafficSignal.UNKNOWN,
-                    hub.tl.status, hub.tl.leftNow())}, direction);
+                    hub.tl.status, sec > 0 ? sec : -1)}, direction);
         }
     }
 

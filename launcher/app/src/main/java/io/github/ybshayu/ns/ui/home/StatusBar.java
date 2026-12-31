@@ -23,7 +23,7 @@ import java.util.ArrayList;
  * <ul>
  *   <li>删掉 P R N D 档位、顶栏车速、原车品牌文字</li>
  *   <li>左 = 5 个图标 + 分隔线 + 定位城市：首页 / 应用 / 壁纸 / 设置（原底部 Dock 的入口搬来）
- *       + 昼夜开关（原品牌点击的 toggleDayNight 搬来，两者互不干扰）</li>
+ *       + 昼夜指示图标（自动切换，仅显示当前昼/夜状态）</li>
  *   <li>中 = 时间 + 日期星期</li>
  *   <li>右 = 状态胶囊 + WiFi / 热点 / 蓝牙 合并成一个胶囊</li>
  *   <li>挂到 Activity 的 stage 层，三个主页 + 五个内页都常驻</li>
@@ -32,14 +32,11 @@ import java.util.ArrayList;
 public class StatusBar extends FrameLayout {
 
     public interface Listener {
-        /** 顶栏 4 个页面入口（原 DockBar 的回调）。 */
+        /** 顶栏 3 个页面入口（原 DockBar 的回调）。 */
         void onHome();
         void onApps();
-        void onWallpaper();
         void onSettings();
-        /** 长按首页图标 = 切换两套主页布局（原首页圆环长按）。 */
-        void onSwitchHomeLayout();
-        /** 昼夜图标 = 翻转日间/夜间（原品牌文字点击）。 */
+        /** 左上角主题按钮 = 打开自动 / 白天 / 夜晚三档菜单。 */
         void onToggleDayNight();
         /** WiFi / 热点 / 蓝牙 开关。 */
         void onToggle(int which, boolean on);
@@ -69,18 +66,18 @@ public class StatusBar extends FrameLayout {
     private final TextView capsuleText;
     private final Toggle[] toggles = new Toggle[3];
     private final IconView dayNightIcon;
-    private final IconView[] navIcons = new IconView[4];
+    private final TextView themeModeLabel;
+    private final IconView[] navIcons = new IconView[3];
     private final IconView pinIcon;
 
-    /** 需要在浅色纸底（极简页）切换颜色的文字与图标。 */
     private final ArrayList<TextView> textViews = new ArrayList<TextView>();
     private final ArrayList<IconView> icons = new ArrayList<IconView>();
     private final ArrayList<View> separators = new ArrayList<View>();
     private final LinearLayout togglesPill;
 
     private Listener listener;
-    private boolean lightMode;
     private boolean night;
+    private int themeMode = io.github.ybshayu.ns.data.Prefs.THEME_AUTO;
     private int activePage = -99;
 
     public StatusBar(Context c) {
@@ -101,12 +98,11 @@ public class StatusBar extends FrameLayout {
         left.setGravity(Gravity.CENTER_VERTICAL);
 
         final String[] paths = {IconPaths.HOUSE_FILL, IconPaths.GRID_FILL,
-                IconPaths.IMG, IconPaths.GEAR_FILL};
-        /* 相框（IMG）保持描边：它内部有山形细节，实心会糊成一坨。 */
-        final boolean[] filled = {true, true, false, true};
-        final int[] sizes = {26, 26, 26, 26};
-        final String[] titles = {"首页", "应用", "壁纸", "设置"};
-        for (int i = 0; i < 4; i++) {
+                IconPaths.GEAR_FILL};
+        final boolean[] filled = {true, true, true};
+        final int[] sizes = {26, 26, 26};
+        final String[] titles = {"首页", "应用", "设置"};
+        for (int i = 0; i < 3; i++) {
             final int idx = i;
             final int sz = sizes[i];
             FrameLayout box = Ui.frame(c);
@@ -125,20 +121,11 @@ public class StatusBar extends FrameLayout {
                     switch (idx) {
                         case 0: listener.onHome(); break;
                         case 1: listener.onApps(); break;
-                        case 2: listener.onWallpaper(); break;
-                        case 3: listener.onSettings(); break;
+                        case 2: listener.onSettings(); break;
                     }
                 }
             });
             addPressFeedback(box);
-            if (i == 0) {
-                box.setOnLongClickListener(new OnLongClickListener() {
-                    public boolean onLongClick(View v) {
-                        if (listener != null) listener.onSwitchHomeLayout();
-                        return true;
-                    }
-                });
-            }
             navIcons[i] = iv;
             icons.add(iv);
             /* v2.7.21：热区 40×40 → 52×52，图标间距 18 → 6。
@@ -150,19 +137,24 @@ public class StatusBar extends FrameLayout {
 
         left.addView(separator(c), Ui.lpm(1, 22, 0, 16, 0, 16, 0));
 
-        /* 第 5 个：昼夜开关。显示当前状态（日=太阳 / 夜=月亮），点击翻转。 */
+        /* 第 4 个：主题按钮。显示当前档位（自动 / 白天 / 夜晚）与太阳/月亮图标，点击开三档菜单。 */
         FrameLayout dnBox = Ui.frame(c);
-        dayNightIcon = Ui.icon(c, SUN, 26, 0xFFFFD479);
-        dnBox.addView(dayNightIcon, Ui.flGravity(26, 26, Gravity.CENTER));
-        dnBox.setContentDescription("切换昼夜");
+        dayNightIcon = Ui.icon(c, SUN, 24, 0xFFFFD479);
+        dnBox.addView(dayNightIcon, Ui.flGravity(24, 24, Gravity.CENTER));
+        dnBox.setContentDescription("切换昼夜主题");
         dnBox.setOnClickListener(new OnClickListener() {
             public void onClick(View v) {
-                logTouch("切换昼夜");
+                logTouch("切换昼夜主题");
                 if (listener != null) listener.onToggleDayNight();
             }
         });
         addPressFeedback(dnBox);
-        left.addView(dnBox, Ui.lpm(52, 52, 0, 0, 0, 0, 0));
+        left.addView(dnBox, Ui.lpm(46, 52, 0, 0, 0, 0, 0));
+        themeModeLabel = Ui.text(c, "自动", 12, Palette.TX, true);
+        themeModeLabel.setAlpha(0.82f);
+        textViews.add(themeModeLabel);
+        left.addView(themeModeLabel, Ui.lpm(42, LayoutParams.WRAP_CONTENT,
+                0, 2, 0, 0, 0));
 
         left.addView(separator(c), Ui.lpm(1, 22, 0, 16, 0, 16, 0));
 
@@ -269,7 +261,7 @@ public class StatusBar extends FrameLayout {
      *
      * <p>之前是 {@code Ui.shadowText}（2.5px 投影）。投影在字周围铺一圈半透明边，
      * 小字号 + 缩放渲染时看起来就是"糊"，而且它只是提高局部对比度，救不了"字色选错"。
-     * 现在改由壁纸顶部补黑保证背景（见 WallpaperView.setTopScrim），白字本身够清楚，
+     * 现在推荐背景顶部就是低亮深蓝，白字本身够清楚，
      * 阴影纯属负收益，直接去掉 —— 笔画边缘立刻变干净。
      */
     private TextView addText(Context c, LinearLayout parent, String s, float size, boolean bold) {
@@ -320,11 +312,10 @@ public class StatusBar extends FrameLayout {
             /* v2.7.4：关闭态原来用 TX2(#9EA8B8) 再乘 0.7 透明度 —— 深底上基本看不见
              * （"蓝牙"这两个字就是这么糊掉的）。改成主文字色 + 0.78 透明度：
              * 仍然是"暗一点"的层级感，但笔画清楚。 */
-            int fg = tint(Palette.TX);
+            int fg = Palette.TX;
             label.setTextColor(fg);
             icon.setColor(fg);
-            dot.setBackground(Ui.oval(v ? Palette.GRN
-                    : (lightMode ? 0x55304060 : 0x66FFFFFF), 0));
+            dot.setBackground(Ui.oval(v ? Palette.GRN : 0x66FFFFFF, 0));
             setAlpha(v ? 1f : 0.78f);
         }
     }
@@ -339,45 +330,41 @@ public class StatusBar extends FrameLayout {
         return which >= 0 && which < toggles.length && toggles[which] != null && toggles[which].on;
     }
 
-    /**
-     * 当前页高亮：前 4 个页面入口，第 5 个昼夜开关不参与。
-     *
-     * <p><b>v2.7.19 修正（顶栏高亮错位）</b>：这里原来是 {@code {-1, 1, 2, 4}}，
-     * 那是**删掉方控之前的 5 个内页编号**（0 方向盘 / 1 应用 / 2 壁纸 / 3 场景 / 4 设置）。
-     * v2.5.7 删掉方向盘页后内页整体 -1，变成 0 应用 / 1 壁纸 / 2 场景 / 3 设置，
-     * 但这张表没跟着改，于是整体错位一格，表现为：
-     * <ul>
-     *   <li>点「应用」→ 一个都不亮</li>
-     *   <li>点「壁纸」→ 亮的是「应用」图标</li>
-     *   <li>点「设置」→ 一个都不亮（4 已经不存在了）</li>
-     * </ul>
-     * 顺序必须与 HomeActivity 的 PAGE_APPS(0) / PAGE_WALLPAPER(1) / PAGE_SETTINGS(3) 对齐。
-     * 场景页(2) 没有顶栏入口，不在表内 —— 进场景页时四个都不亮，这是对的。
-     */
+    /** 当前页高亮：3 个页面入口（首页 / 应用 / 设置），第 4 个昼夜指示不参与。 */
     public void setActive(int index) {
         activePage = index;
-        /* 故意不做 early return：以前靠"index 没变就跳过"，导致主题或底色变化后
-         * 高亮色不跟着刷（applyTint 里只能用 setActive(activePage+1) 再设回来的脏办法）。
-         * 这里一共 4 个图标，刷一次的开销可以忽略。 */
-        int[] pageOf = {-1, 0, 1, 3};
+        /* 与 HomeActivity 的 PAGE_APPS(0) / PAGE_SETTINGS(1) 对齐；主页用 -1。 */
+        int[] pageOf = {-1, 0, 1};
         for (int i = 0; i < navIcons.length; i++) {
             if (navIcons[i] == null) continue;
             boolean on = index == pageOf[i];
-            navIcons[i].setColor(on ? Palette.ACC : tint(Palette.TX));
+            navIcons[i].setColor(on ? Palette.ACC : Palette.TX);
             navIcons[i].setAlpha(on ? 1f : 0.95f);
         }
     }
 
-    /* ---------- 昼夜 / 浅底适配 ---------- */
+    /* ---------- 昼夜 / 三档主题 ---------- */
 
-    /** 主题变了跟着刷图标（车灯自动切换也会走到这里）。 */
-    public void setNight(boolean n) {
-        if (n == night) return;
-        night = n;
-        dayNightIcon.setPath(n ? IconPaths.MOON : SUN,
+    /**
+     * 同步主题档位与实际昼夜状态。自动档用太阳/月亮 +「自动」文字，
+     * 手动白天/夜晚档用对应图标 + 档位文字，点击均可重选。
+     */
+    public void setThemeMode(int mode, boolean isNight) {
+        boolean changed = themeMode != mode || night != isNight;
+        themeMode = mode;
+        night = isNight;
+        String label = io.github.ybshayu.ns.ui.ThemePicker.label(mode);
+        Ui.setText(themeModeLabel, label);
+        dayNightIcon.setPath(isNight ? IconPaths.MOON : SUN,
                 IconPaths.VB, IconPaths.VB, IconPaths.STROKE);
-        dayNightIcon.setColor(n ? 0xFFA9CDFF : 0xFFFFD479);
-        pulseDayNight();
+        dayNightIcon.setColor(mode == io.github.ybshayu.ns.data.Prefs.THEME_AUTO
+                ? Palette.ACC : (isNight ? 0xFFA9CDFF : 0xFFFFD479));
+        if (changed) pulseDayNight();
+    }
+
+    /** 兼容旧调用：仅刷新昼夜图标。 */
+    public void setNight(boolean n) {
+        setThemeMode(themeMode, n);
     }
 
     /** 昼夜图标的点击反馈（原 pulseBrand）。 */
@@ -387,31 +374,12 @@ public class StatusBar extends FrameLayout {
         dayNightIcon.animate().alpha(1f).setDuration(420).start();
     }
 
-    /**
-     * 极简页昼间是浅色纸底（#BCD3EE → #F4F8FC），白字会看不见。
-     * 顶栏常驻到极简页时必须切成深色；内页和另外两个主页仍是白字。
-     */
-    public void setLightMode(boolean light) {
-        if (light == lightMode) return;
-        lightMode = light;
-        applyTint();
-    }
-
-    private int tint(int base) {
-        return lightMode ? 0xFF232D3B : base;
-    }
-
     private void applyTint() {
-        int tx = tint(Palette.TX);
-        /* v2.7.4：不再加任何阴影层 —— 背景由壁纸顶部补黑保证，白字本身足够清楚。 */
-        for (TextView t : textViews) t.setTextColor(tx);
-        for (IconView iv : icons) iv.setColor(tx);
-        for (View s : separators) {
-            s.setBackgroundColor(lightMode ? 0x33232D3B : 0x4DFFFFFF);
-        }
-        togglesPill.setBackground(Ui.glass(999f,
-                lightMode ? 0x14FFFFFF : 0x1AFFFFFF,
-                lightMode ? 0x33232D3B : 0x3DFFFFFF));
+        /* 背景由壁纸顶部补黑保证，顶栏固定白字。 */
+        for (TextView t : textViews) t.setTextColor(Palette.TX);
+        for (IconView iv : icons) iv.setColor(Palette.TX);
+        for (View s : separators) s.setBackgroundColor(0x4DFFFFFF);
+        togglesPill.setBackground(Ui.glass(999f, 0x1AFFFFFF, 0x3DFFFFFF));
         for (Toggle t : toggles) if (t != null) t.setOn(t.on);
         /* v2.7.19：这里原来写 setActive(activePage + 1); setActive(activePage);
          * 是为了绕过 setActive 的 early return。现在 setActive 每次都重刷，一次就够。 */

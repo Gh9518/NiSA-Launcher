@@ -126,7 +126,8 @@ public final class LaneStripView extends View {
         float cellWidth = Math.min(availableWidth / laneCount,
                 maxIconHeight * ICON_RATIO + 16f * contentScale);
         float inset = Math.min(6f * contentScale, cellWidth * 0.18f);
-        float markerHeight = Math.min(2.5f * contentScale, availableHeight * 0.08f);
+        /* v1.0.47：推荐车道标记加粗，配合柔和实底色块强化辨识。 */
+        float markerHeight = Math.min(4f * contentScale, availableHeight * 0.11f);
         float markerGap = Math.min(4f * contentScale, availableHeight * 0.12f);
         float iconHeight = Math.min(maxIconHeight, Math.min(
                 availableHeight - markerHeight - markerGap, (cellWidth - 2f * inset) / ICON_RATIO));
@@ -147,6 +148,15 @@ public final class LaneStripView extends View {
                 canvas.drawRect(dividerX - 0.5f * contentScale, dividerTop,
                         dividerX + 0.5f * contentScale, dividerTop + dividerHeight, paint);
             }
+            if (advised[index]) {
+                /* 推荐车道柔和实底：即使远看也能一眼分辨「该走哪条」。 */
+                float pad = Math.min(4f * contentScale, cellWidth * 0.09f);
+                paint.setColor(Palette.alpha(advisedColor, 0x2E));
+                bounds.set(center - cellWidth / 2f + pad, top - pad,
+                        center + cellWidth / 2f - pad,
+                        top + iconHeight + markerGap + markerHeight + pad);
+                canvas.drawRoundRect(bounds, 10f * contentScale, 10f * contentScale, paint);
+            }
             if (arrows[index] == null) {
                 float dashWidth = Math.min(14f * contentScale, iconWidth * 0.6f);
                 float dashHeight = Math.min(2f * contentScale, iconHeight * 0.1f);
@@ -160,7 +170,7 @@ public final class LaneStripView extends View {
                 arrows[index].draw(canvas);
             }
             if (advised[index]) {
-                float markerWidth = Math.min(16f * contentScale, cellWidth * 0.45f);
+                float markerWidth = Math.min(24f * contentScale, cellWidth * 0.62f);
                 float markerTop = top + iconHeight + markerGap;
                 paint.setColor(advisedColor);
                 bounds.set(center - markerWidth / 2f, markerTop,

@@ -49,6 +49,8 @@ public class DockBar extends FrameLayout {
 
     private Listener listener;
     private boolean playing;
+    /** v1.0.7：无播放时的占位文案（跟随所选音乐播放控件来源）。 */
+    private String idleLabel = "未在播放";
 
     private static final int WRAP = LayoutParams.WRAP_CONTENT;
 
@@ -182,7 +184,7 @@ public class DockBar extends FrameLayout {
     /** v2.2.0：页面高亮已搬到顶栏，DockBar 不再维护 activeIndex。 */
 
     public void setMusic(String title, String artistName, boolean isPlaying) {
-        String t = title == null || title.length() == 0 ? "未在播放" : title;
+        String t = title == null || title.length() == 0 ? idleLabel : title;
         String a = artistName == null ? "" : artistName;
         // refresh 是每秒跑一次的，值没变就别重设（TextView.setText + 图标重解析在车机上都是白费）
         if (t.equals(song.getText().toString()) && a.equals(artist.getText().toString())
@@ -216,6 +218,11 @@ public class DockBar extends FrameLayout {
         int w = progressTrack.getWidth();
         p.width = (int) (w * Math.max(0f, Math.min(1f, ratio)));
         progressFill.setLayoutParams(p);
+    }
+
+    /** 无播放时的占位文案，例如「飞牛音乐 · 未在播放」。 */
+    public void setIdleLabel(String label) {
+        idleLabel = label == null || label.length() == 0 ? "未在播放" : label;
     }
 
     /** 蓝牙音乐未连接时的提示。 */

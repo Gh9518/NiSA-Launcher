@@ -17,7 +17,7 @@ _demo/
 # 冒烟测试截图（数百张 PNG，验收留档，不入库）
 _shots/
 
-# 构建时由 CHANGELOG.md 生成，打进 APK assets（设置→关于/更新记录）
+# 更新记录源码仅留在仓库，不打包进 APK
 launcher/app/src/main/assets/changelog.txt
 
 # JVM 崩溃日志（构建时 javac 偶发）

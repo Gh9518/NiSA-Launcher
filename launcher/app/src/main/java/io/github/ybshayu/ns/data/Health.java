@@ -43,15 +43,10 @@ public final class Health {
         }
     }
 
-    public static final Item VEHICLE = new Item("车辆信息", HsaeService.VEHICLE, true);
-    public static final Item AIR = new Item("空调", HsaeService.AIR, false);
-    public static final Item DIAGNOSE = new Item("诊断", HsaeService.DIAGNOSE, true);
-    public static final Item SETTINGS = new Item("设置", HsaeService.SETTINGS, false);
     public static final Item BT = new Item("蓝牙音乐", HsaeService.BT_MUSIC_MANAGER, true);
 
-    /** 巡检顺序 = 界面显示顺序。 */
-    /* v2.5.7：HMI（方控按键）一项随方控一起移除。 */
-    public static final Item[] BINDERS = {VEHICLE, AIR, DIAGNOSE, SETTINGS, BT};
+    /** 巡检顺序 = 界面显示顺序。车辆/空调/诊断/设置服务已移除。 */
+    public static final Item[] BINDERS = {BT};
 
     private Health() {
     }

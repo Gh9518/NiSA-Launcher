@@ -11,6 +11,8 @@ import android.util.Log;
 import io.github.ybshayu.ns.HsaeService;
 import io.github.ybshayu.ns.recv.A2dpMusicReceiver;
 import io.github.ybshayu.ns.recv.ANaviReceiver;
+import io.github.ybshayu.ns.recv.FnDirectClient;
+import io.github.ybshayu.ns.recv.FnMusicBridge;
 import io.github.ybshayu.ns.binder.BtMusicClient;
 import io.github.ybshayu.ns.binder.RadioClient;
 import io.github.ybshayu.ns.binder.SourceClient;
@@ -48,6 +50,14 @@ public final class DataHub {
         // 只压掉亚秒级翻回。见 tlVisible()。
         public long clearedAt;
 
+        /* v1.0.26：多方向灯态（同一批到达的完整路口快照）。来源有两类：
+         * ① 修改版高德（yh）巡航广播 NAVITOOL_CRUISE_TRAFFIC_LIGHTS 的 lights 数组；
+         * ② 定制高德在 60073 里附带的 lightsData 数组。
+         * 与单灯 60073 互不覆盖：multi 新鲜时灯条优先画多方向，否则回退单灯。 */
+        public MultiLight[] multi;
+        public long multiAt;
+        public long multiClearedAt;
+
         /**
          * v3.3.3: 6 s was shorter than the gap between frames on this car
          * (60073 arrives 13~64 times a minute, i.e. up to 4.6 s apart), so the
@@ -80,14 +90,42 @@ public final class DataHub {
          * carries the phase length, not Amap's displayed remainder. A constant
          * 3 s offset is the real-car calibration.
          */
+        /**
+         * v1.0.24: current phase total seconds - red uses redLeft, green uses redLeft
+         * (falling back to the constant greenLast when a frame carries 0).
+         */
+        public int phaseBase() {
+            if (status == 1) return redLeft;
+            if (status == 4) return redLeft > 0 ? redLeft : greenLast;
+            return 0;
+        }
+
         public int leftNow() {
-            int base;
-            if (status == 1) base = redLeft;
-            else if (status == 4) base = redLeft > 0 ? redLeft : greenLast;
-            else base = 0;
+            int base = phaseBase();
             if (base <= 0) return 0;
             long elapsed = (SystemClock.elapsedRealtime() - updatedMs) / 1000;
-            return (int) Math.max(0, base - elapsed - 3);
+            int raw = (int) (base - elapsed);
+            if (raw <= 0) return 0;
+            /* v1.0.24: keep the 3 s lead calibration but never let it collapse the
+             * tail to 0 - the lamp used to vanish for the last ~3 s of every phase. */
+            return Math.max(1, raw - 3);
+        }
+    }
+
+    /**
+     * v1.0.26：单个方向的灯态（已换算成桌面内部的 TrafficSignal 语义）。
+     * direction = TrafficSignal.LEFT/STRAIGHT/RIGHT/UNKNOWN；status = 1 红 / 4 绿。
+     */
+    public static final class MultiLight {
+        public final int direction;
+        public final int status;
+        /** 收到这一帧时的剩余秒数；-1 = 只带灯色没有秒数。 */
+        public final int baseSec;
+
+        public MultiLight(int direction, int status, int baseSec) {
+            this.direction = direction;
+            this.status = status;
+            this.baseSec = baseSec;
         }
     }
 
@@ -180,28 +218,39 @@ public final class DataHub {
          * 那些方法一行都没改。USB 和收音机各自是独立对象（usbSlot / radioSlot），
          * 由 arbitrate() 决定 hub.now 指向谁。
          * 绝不让 USB/FM 写 music —— 会污染 ConnectivityProvider 的 lastMetaAt
-         * 和 ScenarioEngine 的 playing 判断。 */
+         * 和 ConnectivityProvider 的 playing 判断。 */
         public int source = 4;          // SourceClient.SRC_BT_MUSIC（蓝牙槽的固定值）
         public int band = -1;           // FM: 1=AM1 2=AM2 3=FM1 4=FM2 5=FM3
         public double freq = -1;        // FM: 90.5
         public boolean stereo;          // FM: 立体声（Client 层已做 3 秒滞回压抖）
         public long presetIndex = -1;   // FM: 预设位序
-        /** >=0 表示有真实进度（USB），-1 表示沿用蓝牙那套「playedMs + 流逝时间」估算。 */
+        /** >=0 表示有真实进度（USB / MediaSession），-1 表示沿用蓝牙那套「playedMs + 流逝时间」估算。 */
         public long realPosMs = -1;
+        /** v1.0.29：realPosMs 的采样时刻（elapsedRealtime），播放中本地按流逝时间外推。
+         *  飞牛 / 汽水 MediaSession 的 PlaybackState.position 常停在采样点不递增，
+         *  仅靠 realPosMs 会让时间栏一直不动；采样后外推、下次轮询再校准。 */
+        public long realPosAt;
 
         public boolean hasData() {
             return title.length() > 0 || lyricLine.length() > 0;
         }
         public int progressSec() {
             if (realPosMs >= 0) {
-                long cap = durationMs > 0 ? durationMs : realPosMs;
-                return (int) (Math.min(realPosMs, Math.max(0, cap)) / 1000L);
+                long ms = realPosMs;
+                if (playing && realPosAt > 0) {
+                    long dt = SystemClock.elapsedRealtime() - realPosAt;
+                    if (dt > 0 && dt < 600000L) ms += dt;
+                }
+                if (durationMs > 0 && ms > durationMs) ms = durationMs;
+                return (int) (Math.max(0, ms) / 1000L);
             }
-            if (durationMs <= 0) return 0;
-            long ms = playing
+            long ms = playing && trackStartMs > 0
                     ? playedMs + (SystemClock.elapsedRealtime() - trackStartMs)
                     : playedMs;
-            return (int) Math.min(durationMs, Math.max(0, ms)) / 1000;
+            /* v1.0.30：通知路径常拿不到总长，此时仍按本地计时推进已播时间，
+             * 不再固定返回 00:00（总长显示 --:--）。 */
+            if (durationMs <= 0) return (int) (Math.max(0, ms) / 1000L);
+            return (int) (Math.min(durationMs, Math.max(0, ms)) / 1000L);
         }
     }
 
@@ -312,6 +361,13 @@ public final class DataHub {
     public final Music usbSlot = new Music();
     /** v2.8.0：收音机槽。数据由 RadioClient 的 IRadioStateListener 驱动。 */
     public final Music radioSlot = new Music();
+    /** 官方飞牛音乐槽：由 NotificationListenerService + RemoteController 驱动。 */
+    public final Music fnSlot = new Music();
+    /** v1.0.36：音乐账号直连槽（全库漫游随机，MediaPlayer + LRC）。 */
+    public final Music directSlot = new Music();
+    /** 非 HSAE 音源编号，避免与 SourceConst.App (0..4) 冲突。 */
+    public static final int SRC_FN_MUSIC = 5;
+    public static final int SRC_FN_DIRECT = 6;
     /**
      * v2.8.0：<b>当前该显示的槽</b>，UI 一律读它。
      *
@@ -341,11 +397,7 @@ public final class DataHub {
 
     private ANaviReceiver naviReceiver;
     private A2dpMusicReceiver a2dpReceiver;
-    private VehicleProvider vehicleProvider;
     private ConnectivityProvider connectivity;
-    private AirProvider airProvider;
-    private DiagnoseProvider diagnoseProvider;
-    private SettingsProvider settingsProvider;
     private WeatherProvider weatherProvider;
     private Prefs prefs;
     private boolean started;
@@ -361,11 +413,21 @@ public final class DataHub {
     // traffic-light mystery by showing exactly what Amap broadcasts)
     private final java.util.HashMap<Integer, Integer> keyTypeCounts =
             new java.util.HashMap<Integer, Integer>();
+    private final java.util.HashMap<Integer, Long> keyTypeLastAt =
+            new java.util.HashMap<Integer, Long>();
     private int anaviTotal;
+    /** v1.0.47：修改版高德巡航红绿灯广播累计帧数（0 = 本车机无该数据源）。 */
+    public volatile int cruiseLightFrames;
 
     private DataHub(Context c) {
         ctx = c.getApplicationContext();
         prefs = new Prefs(ctx);
+        fnSlot.source = SRC_FN_MUSIC;
+        directSlot.source = SRC_FN_DIRECT;
+    }
+
+    public Context getContext() {
+        return ctx;
     }
 
     public static synchronized DataHub get(Context c) {
@@ -376,31 +438,34 @@ public final class DataHub {
     public void start() {
         if (started) return;
         started = true;
-        VehicleProvider.AppCtx.set(ctx);
+        FnMusicBridge.setHub(this);
+        // 覆盖安装 / 更新后让系统重新绑定通知监听服务（API 24+）
+        FnMusicBridge.requestRebindIfNeeded(ctx);
+        // v1.0.35：记录通知授权/绑定/包名诊断，并在服务被系统解绑后每 60s 尝试重绑。
+        FnMusicBridge.diagnose(ctx, true);
+        main.removeCallbacks(fnWatchdog);
+        main.postDelayed(fnWatchdog, 30000L);
 
         naviReceiver = new ANaviReceiver(this);
         a2dpReceiver = new A2dpMusicReceiver(this);
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(ANaviReceiver.ACTION);
-        filter.addAction(A2dpMusicReceiver.ACTION_METADATA);
-        filter.addAction(A2dpMusicReceiver.ACTION_PLAYSTATUS);
+        /* v1.0.24: each receiver gets its own action filter. Sharing one filter made
+         * every 60073/10001 frame also hit the A2DP receiver and vice versa. */
+        IntentFilter navFilter = new IntentFilter();
+        navFilter.addAction(ANaviReceiver.ACTION);
+        /* v1.0.26：修改版高德（yh）巡航红绿灯广播（标准版高德巡航时不发红绿灯）。 */
+        navFilter.addAction(ANaviReceiver.ACTION_CRUISE_LIGHT);
+        IntentFilter a2dpFilter = new IntentFilter();
+        a2dpFilter.addAction(A2dpMusicReceiver.ACTION_METADATA);
+        a2dpFilter.addAction(A2dpMusicReceiver.ACTION_PLAYSTATUS);
         try {
-            ctx.registerReceiver(naviReceiver, filter);
-            ctx.registerReceiver(a2dpReceiver, filter);
+            ctx.registerReceiver(naviReceiver, navFilter);
+            ctx.registerReceiver(a2dpReceiver, a2dpFilter);
         } catch (Throwable ignored) {
         }
 
-        vehicleProvider = new VehicleProvider(this, main);
-        vehicleProvider.start();
         connectivity = new ConnectivityProvider(this, main);
         // v3.7.0: re-arm 计划任务 alarms on every start (boot path included)
         connectivity.start();
-        airProvider = new AirProvider(this, main);
-        airProvider.start();
-        diagnoseProvider = new DiagnoseProvider(this, main);
-        diagnoseProvider.start();
-        settingsProvider = new SettingsProvider(this, main);
-        settingsProvider.start();
         // 天气：高德官网接口，无 key；有网才取，取不到就整段隐藏
         weatherProvider = new WeatherProvider(this, main);
         weatherProvider.start();
@@ -410,7 +475,20 @@ public final class DataHub {
         /* v2.1.5：服务层看门狗（首次巡检在 30 秒后，给各 provider 自己连接的时间） */
         main.removeCallbacks(healthTick);
         main.postDelayed(healthTick, HEALTH_MS);
+        /* v1.0.36：上次选的是「直连飞牛」时开机自动恢复漫游播放。 */
+        if (prefs.getMusicSource() == Prefs.MUSIC_SRC_DIRECT) {
+            selectMusicSource(Prefs.MUSIC_SRC_DIRECT);
+        }
     }
+
+    private final Runnable fnWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (!started) return;
+            FnMusicBridge.diagnose(ctx, false);
+            main.postDelayed(this, 30000L);
+        }
+    };
 
     private final Runnable keyTypeDump = new Runnable() {
         @Override
@@ -451,7 +529,20 @@ public final class DataHub {
             Integer c = keyTypeCounts.get(Integer.valueOf(keyType));
             keyTypeCounts.put(Integer.valueOf(keyType),
                     Integer.valueOf(c == null ? 1 : c.intValue() + 1));
+            keyTypeLastAt.put(Integer.valueOf(keyType),
+                    Long.valueOf(SystemClock.elapsedRealtime()));
             anaviTotal++;
+        }
+    }
+
+    /** v1.0.35：某 KEY_TYPE 的「累计帧数/距上一帧秒数」，用于日志自证数据源是否存在。 */
+    public String keyTypeStat(int keyType) {
+        synchronized (keyTypeCounts) {
+            Integer c = keyTypeCounts.get(Integer.valueOf(keyType));
+            Long at = keyTypeLastAt.get(Integer.valueOf(keyType));
+            int n = c == null ? 0 : c.intValue();
+            long age = at == null ? -1L : (SystemClock.elapsedRealtime() - at.longValue()) / 1000L;
+            return n + "/" + (age < 0 ? "-" : age) + "s";
         }
     }
 
@@ -610,6 +701,34 @@ public final class DataHub {
     private void arbitrate() {
         if (!started) return;
 
+        /* v1.0.36：用户在播放控件右上角显式选的档位优先于 HSAE 自动仲裁。 */
+        int mode = prefs.getMusicSource();
+        if (mode == Prefs.MUSIC_SRC_DIRECT) {
+            FnDirectClient.get(ctx).tick();
+            return;
+        }
+
+        /* v1.0.37：显式选中飞牛/汽水控件时，桌面音乐卡只认 fnSlot，
+         * 绝不被 HSAE 蓝牙/USB 自动仲裁覆盖（否则切走再切回就看不到歌词）。
+         * 会话未就绪时保留槽位与占位，等通知重扫/新通知到达再填。 */
+        if (mode == Prefs.MUSIC_SRC_FN || mode == Prefs.MUSIC_SRC_QS) {
+            syncUsbSlot();
+            if (curSource != SRC_FN_MUSIC || now != fnSlot) {
+                Music before = now;
+                curSource = SRC_FN_MUSIC;
+                now = fnSlot;
+                if (before != now) notifyMusic();
+            }
+            return;
+        }
+
+        /* 官方飞牛音乐优先：桌面音乐卡由飞牛 MediaSession / 通知独占，
+         * 不被 HSAE 的 SourceClient 覆盖；会话或通知结束时 clearFnMusic 立即回退。 */
+        if (curSource == SRC_FN_MUSIC) {
+            if (FnMusicBridge.isLive()) return;
+            clearFnMusic("播放控件已结束");
+        }
+
         /* 启动竞态兜底：车机上 ISource / USB / RADIO 常比桌面晚发布，
          * 启动那一下连不上不能就此永久降级。每 10 秒补一次，连上即停。 */
         long nowMs = SystemClock.elapsedRealtime();
@@ -620,27 +739,8 @@ public final class DataHub {
             if (radioClient == null) connectRadio();
         }
 
-        /* USB：从 Client 缓存搬进槽。不管当前音源是不是 USB 都保持新鲜，
-         * 这样切过去的第一秒就有正确数据。 */
-        if (usbClient != null) {
-            usbClient.tick();
-            if (usbClient.hasData()) {
-                usbSlot.source = SourceClient.SRC_USB_MUSIC;
-                usbSlot.title = usbClient.track();
-                usbSlot.artist = usbClient.artist();
-                usbSlot.album = usbClient.album();
-                usbSlot.durationMs = usbClient.durationMs();
-                usbSlot.realPosMs = usbClient.positionMs();
-                usbSlot.playing = usbClient.isPlaying();
-            } else if (usbSlot.title.length() > 0) {
-                usbSlot.title = "";
-                usbSlot.artist = "";
-                usbSlot.album = "";
-                usbSlot.durationMs = 0;
-                usbSlot.realPosMs = -1;
-                usbSlot.playing = false;
-            }
-        }
+        syncUsbSlot();
+        if (mode == Prefs.MUSIC_SRC_USB || mode == Prefs.MUSIC_SRC_BT) return;
 
         if (sourceClient == null) return;
         int src = sourceClient.current();
@@ -664,6 +764,129 @@ public final class DataHub {
         fl().log("SRC", "音源 -> " + SourceClient.name(src)
                 + (before != now ? "（视图已切换）" : ""));
         if (before != now) notifyMusic();
+    }
+
+    /** USB：从 Client 缓存搬进槽，不管当前是否 USB 都保持新鲜，切过去第一秒即有数据。 */
+    private void syncUsbSlot() {
+        if (usbClient == null) return;
+        usbClient.tick();
+        if (usbClient.hasData()) {
+            usbSlot.source = SourceClient.SRC_USB_MUSIC;
+            usbSlot.title = usbClient.track();
+            usbSlot.artist = usbClient.artist();
+            usbSlot.album = usbClient.album();
+            usbSlot.durationMs = usbClient.durationMs();
+            usbSlot.realPosMs = usbClient.positionMs();
+            usbSlot.realPosAt = SystemClock.elapsedRealtime();
+            usbSlot.playing = usbClient.isPlaying();
+        } else if (usbSlot.title.length() > 0) {
+            usbSlot.title = "";
+            usbSlot.artist = "";
+            usbSlot.album = "";
+            usbSlot.durationMs = 0;
+            usbSlot.realPosMs = -1;
+            usbSlot.realPosAt = 0;
+            usbSlot.playing = false;
+        }
+    }
+
+    /** v1.0.36：播放控件右上角五档音源切换入口（0 直连 / 1 飞牛 / 2 USB / 3 蓝牙 / 4 汽水）。 */
+    public void selectMusicSource(int mode) {
+        if (!started) start();
+        if (mode < Prefs.MUSIC_SRC_FN || mode > Prefs.MUSIC_SRC_BT) {
+            mode = Prefs.MUSIC_SRC_FN;
+        }
+        int prevMode = prefs.getMusicSource();
+        prefs.setMusicSource(mode);
+        /* v1.0.37：仅在飞牛/汽水控件之间互切时重置会话过滤状态；
+         * 切到直连/本地/蓝牙时保留 fnSlot 缓存，切回可立即恢复。 */
+        if ((prevMode == Prefs.MUSIC_SRC_FN || prevMode == Prefs.MUSIC_SRC_QS)
+                && (mode == Prefs.MUSIC_SRC_FN || mode == Prefs.MUSIC_SRC_QS)) {
+            FnMusicBridge.onSourceChanged();
+        }
+        FnDirectClient dc = FnDirectClient.get(ctx);
+        Music before = now;
+        switch (mode) {
+            case Prefs.MUSIC_SRC_DIRECT:
+                curSource = SRC_FN_DIRECT;
+                now = directSlot;
+                dc.start();
+                fl().log("SRC", "音源 -> " + FnMusicBridge.sourceName(ctx));
+                break;
+            case Prefs.MUSIC_SRC_USB:
+                dc.stop();
+                curSource = SourceClient.SRC_USB_MUSIC;
+                now = usbSlot;
+                fl().log("SRC", "音源 -> " + FnMusicBridge.sourceName(ctx));
+                break;
+            case Prefs.MUSIC_SRC_BT:
+                dc.stop();
+                curSource = SourceClient.SRC_BT_MUSIC;
+                now = music;
+                fl().log("SRC", "音源 -> " + FnMusicBridge.sourceName(ctx));
+                break;
+            default:
+                dc.stop();
+                curSource = SRC_FN_MUSIC;
+                now = fnSlot;
+                fl().log("SRC", "音源 -> " + FnMusicBridge.sourceName(ctx));
+                break;
+        }
+        if (before != now) fl().log("SRC", "（视图已切换）");
+        notifyMusic();
+        if (mode == Prefs.MUSIC_SRC_FN || mode == Prefs.MUSIC_SRC_QS) {
+            /* 主动重扫当前活动通知：后台正在播放时不必等下一条通知才出歌名/歌词。 */
+            FnMusicBridge.rescanActive();
+        }
+    }
+
+    /** 直连播放开始 / 切歌时由 FnDirectClient 调用，确保视图指向直连槽。 */
+    public void selectDirectMusic() {
+        if (curSource == SRC_FN_DIRECT && now == directSlot) return;
+        Music before = now;
+        curSource = SRC_FN_DIRECT;
+        now = directSlot;
+        if (before != now) notifyMusic();
+    }
+
+    /** 官方飞牛音乐通知到达 / 媒体会话就绪：把桌面音乐卡切到飞牛槽。 */
+    public void selectFnMusic() {
+        if (!started) start();
+        boolean changed = curSource != SRC_FN_MUSIC || now != fnSlot;
+        Music before = now;
+        curSource = SRC_FN_MUSIC;
+        now = fnSlot;
+        if (changed) {
+            fl().log("SRC", "音源 -> " + FnMusicBridge.sourceName(ctx)
+                    + (before != now ? "（视图已切换）" : ""));
+            if (before != now) notifyMusic();
+        }
+    }
+
+    /** 飞牛音乐会话 / 通知结束：清空槽并立即回退到 HSAE 当前音源。 */
+    public void clearFnMusic(String reason) {
+        if (curSource != SRC_FN_MUSIC) return;
+        synchronized (fnSlot) {
+            fnSlot.title = "";
+            fnSlot.artist = "";
+            fnSlot.album = "";
+            fnSlot.lyricLine = "";
+            fnSlot.durationMs = 0;
+            fnSlot.realPosMs = -1;
+            fnSlot.realPosAt = 0;
+            fnSlot.playing = false;
+        }
+        Music before = now;
+        now = music;
+        curSource = -1;
+        fl().log("SRC", "飞牛音乐退出: " + reason);
+        if (before != now) notifyMusic();
+        arbitrate();
+    }
+
+    /** 飞牛/汽水槽数据变化（歌名、播放态、进度）时立即刷新界面。 */
+    public void notifyMusicFromBridge() {
+        notifyMusic();
     }
 
     /** 收音机回调落槽。频率变化是低频事件，可以 notify。 */
@@ -774,59 +997,6 @@ public final class DataHub {
         updateProgress(posMs, music.durationMs);
     }
 
-    /**
-     * <b>仅供验收</b>：adb shell am start --ei fakeSource 1|2 注入假数据，
-     * 让手机（没有任何车机服务）也能看到 FM / USB 卡片的真实布局。
-     *
-     * <p>不会写进 Prefs，重启即消失。真车上有 ISource 时 arbitrate() 会覆盖它 ——
-     * 但真车上不会有人传这个参数。
-     */
-    public void debugForceSource(int src) {
-        if (src == SourceClient.SRC_RADIO) {
-            radioSlot.source = SourceClient.SRC_RADIO;
-            radioSlot.band = 3;          // FM1
-            radioSlot.freq = 90.5;
-            radioSlot.stereo = true;
-            radioSlot.presetIndex = 4;
-            radioSlot.title = "90.5";
-            radioSlot.artist = "FM1";
-            radioSlot.album = "立体声";
-            radioSlot.realPosMs = -1;
-            radioSlot.playing = true;
-            now = radioSlot;
-            curSource = SourceClient.SRC_RADIO;
-        } else if (src == SourceClient.SRC_USB_MUSIC) {
-            usbSlot.source = SourceClient.SRC_USB_MUSIC;
-            usbSlot.title = "苦行僧 (Live)";
-            usbSlot.artist = "GAI";
-            usbSlot.album = "乐人live";
-            usbSlot.durationMs = 296000;
-            usbSlot.realPosMs = 83000;
-            usbSlot.playing = true;
-            now = usbSlot;
-            curSource = SourceClient.SRC_USB_MUSIC;
-        } else if (src == 3) {
-            /* 假蓝牙：往蓝牙槽塞一组数据，用来和 FM / USB 对比三种布局。
-             * 只会被 --ei fakeSource 3 触发，且不写 Prefs。 */
-            music.source = SourceClient.SRC_BT_MUSIC;
-            music.title = "苦行僧 (Live)";
-            music.artist = "GAI";
-            music.album = "乐人live";
-            music.lyricLine = "我要穿越这片沙漠";
-            music.durationMs = 296000;
-            music.playedMs = 83000;
-            music.trackStartMs = SystemClock.elapsedRealtime();
-            music.playing = true;
-            music.realPosMs = -1;
-            now = music;
-            curSource = SourceClient.SRC_BT_MUSIC;
-        } else {
-            now = music;
-            curSource = SourceClient.SRC_BT_MUSIC;
-        }
-        notifyMusic();
-    }
-
     /* ------------------------------------------------------------------
      * v2.1.5：服务层看门狗
      *
@@ -858,45 +1028,8 @@ public final class DataHub {
     };
 
     private void healthCheck() {
-        watch(HsaeService.VEHICLE,
-                vehicleProvider != null && vehicleProvider.isBound(), vehicleRepair);
-        watch(HsaeService.AIR,
-                airProvider != null && airProvider.isBound(), airRepair);
-        watch(HsaeService.DIAGNOSE,
-                diagnoseProvider != null && diagnoseProvider.isBound(), diagnoseRepair);
-        watch(HsaeService.SETTINGS,
-                settingsProvider != null && settingsProvider.isBound(), settingsRepair);
         watch(HsaeService.BT_MUSIC_MANAGER, btMusic != null, btRepair);
     }
-
-    private final Runnable vehicleRepair = new Runnable() {
-        public void run() {
-            if (vehicleProvider == null) return;
-            vehicleProvider.stop();
-            vehicleProvider.start();
-        }
-    };
-    private final Runnable airRepair = new Runnable() {
-        public void run() {
-            if (airProvider == null) return;
-            airProvider.stop();
-            airProvider.start();
-        }
-    };
-    private final Runnable diagnoseRepair = new Runnable() {
-        public void run() {
-            if (diagnoseProvider == null) return;
-            diagnoseProvider.stop();
-            diagnoseProvider.start();
-        }
-    };
-    private final Runnable settingsRepair = new Runnable() {
-        public void run() {
-            if (settingsProvider == null) return;
-            settingsProvider.stop();
-            settingsProvider.start();
-        }
-    };
     private final Runnable btRepair = new Runnable() {
         public void run() {
             if (btMusic != null) {
@@ -961,18 +1094,6 @@ public final class DataHub {
 
     /** 桌面当前是否持有某个服务的连接（看门狗与自检页共用）。 */
     public boolean isBound(String service) {
-        if (HsaeService.VEHICLE.equals(service)) {
-            return vehicleProvider != null && vehicleProvider.isBound();
-        }
-        if (HsaeService.AIR.equals(service)) {
-            return airProvider != null && airProvider.isBound();
-        }
-        if (HsaeService.DIAGNOSE.equals(service)) {
-            return diagnoseProvider != null && diagnoseProvider.isBound();
-        }
-        if (HsaeService.SETTINGS.equals(service)) {
-            return settingsProvider != null && settingsProvider.isBound();
-        }
         if (HsaeService.HMI.equals(service)) {
             /* v2.5.7：方控取消后不再连 HMI binder，这一路永远算"不可用"。 */
             return false;
@@ -1084,8 +1205,20 @@ public final class DataHub {
     }
 
     public void musicPlay() {
+        if (curSource == SRC_FN_DIRECT) {
+            FnDirectClient.get(ctx).play();
+            return;
+        }
+        if (curSource == SRC_FN_MUSIC) {
+            FnMusicBridge.control(FnMusicBridge.CMD_TOGGLE);
+            return;
+        }
         fl().log("BTM", "指令 play, binder=" + (btMusic != null ? "已连接" : "未连接"));
-        if (btMusic == null) return;
+        if (btMusic == null) {
+            /* v1.0.35：车机 BTM 未发布时媒体键兜底，避免按钮完全无响应。 */
+            FnMusicBridge.control(FnMusicBridge.CMD_TOGGLE);
+            return;
+        }
         try {
             btMusic.play();
         } catch (Throwable t) {
@@ -1094,8 +1227,19 @@ public final class DataHub {
     }
 
     public void musicPause() {
+        if (curSource == SRC_FN_DIRECT) {
+            FnDirectClient.get(ctx).pause();
+            return;
+        }
+        if (curSource == SRC_FN_MUSIC) {
+            FnMusicBridge.control(FnMusicBridge.CMD_TOGGLE);
+            return;
+        }
         fl().log("BTM", "指令 pause, binder=" + (btMusic != null ? "已连接" : "未连接"));
-        if (btMusic == null) return;
+        if (btMusic == null) {
+            FnMusicBridge.control(FnMusicBridge.CMD_TOGGLE);
+            return;
+        }
         try {
             btMusic.pause();
         } catch (Throwable t) {
@@ -1104,6 +1248,14 @@ public final class DataHub {
     }
 
     public void musicPrev() {
+        if (curSource == SRC_FN_DIRECT) {
+            FnDirectClient.get(ctx).prev();
+            return;
+        }
+        if (curSource == SRC_FN_MUSIC) {
+            FnMusicBridge.control(FnMusicBridge.CMD_PREV);
+            return;
+        }
         if (curSource == SourceClient.SRC_RADIO) {
             fl().log("RADIO", "指令 prev, binder=" + (radioClient != null ? "已连接" : "未连接"));
             if (radioClient != null) radioClient.prev();
@@ -1115,7 +1267,10 @@ public final class DataHub {
             return;
         }
         fl().log("BTM", "指令 prev, binder=" + (btMusic != null ? "已连接" : "未连接"));
-        if (btMusic == null) return;
+        if (btMusic == null) {
+            FnMusicBridge.control(FnMusicBridge.CMD_PREV);
+            return;
+        }
         try {
             btMusic.prev();
         } catch (Throwable t) {
@@ -1124,6 +1279,14 @@ public final class DataHub {
     }
 
     public void musicNext() {
+        if (curSource == SRC_FN_DIRECT) {
+            FnDirectClient.get(ctx).next();
+            return;
+        }
+        if (curSource == SRC_FN_MUSIC) {
+            FnMusicBridge.control(FnMusicBridge.CMD_NEXT);
+            return;
+        }
         if (curSource == SourceClient.SRC_RADIO) {
             fl().log("RADIO", "指令 next, binder=" + (radioClient != null ? "已连接" : "未连接"));
             if (radioClient != null) radioClient.next();
@@ -1135,7 +1298,10 @@ public final class DataHub {
             return;
         }
         fl().log("BTM", "指令 next, binder=" + (btMusic != null ? "已连接" : "未连接"));
-        if (btMusic == null) return;
+        if (btMusic == null) {
+            FnMusicBridge.control(FnMusicBridge.CMD_NEXT);
+            return;
+        }
         try {
             btMusic.next();
         } catch (Throwable t) {
@@ -1144,6 +1310,14 @@ public final class DataHub {
     }
 
     public void musicPlayPause() {
+        if (curSource == SRC_FN_DIRECT) {
+            FnDirectClient.get(ctx).toggle();
+            return;
+        }
+        if (curSource == SRC_FN_MUSIC) {
+            FnMusicBridge.control(FnMusicBridge.CMD_TOGGLE);
+            return;
+        }
         if (curSource == SourceClient.SRC_RADIO) {
             if (radioClient == null) return;
             if (radioPlaying) {
@@ -1171,6 +1345,7 @@ public final class DataHub {
     public void stop() {
         if (!started) return;
         started = false;
+        FnDirectClient.get(ctx).stop();
         main.removeCallbacks(btRetryTask);
         main.removeCallbacks(healthTick);
         /* v2.8.0：注销多音源回调，否则服务端会一直往死掉的 stub 推 */
@@ -1199,13 +1374,10 @@ public final class DataHub {
             ctx.unregisterReceiver(a2dpReceiver);
         } catch (Throwable ignored) {
         }
-        if (vehicleProvider != null) vehicleProvider.stop();
         if (connectivity != null) connectivity.stop();
-        if (airProvider != null) airProvider.stop();
-        if (diagnoseProvider != null) diagnoseProvider.stop();
-        if (settingsProvider != null) settingsProvider.stop();
         if (weatherProvider != null) weatherProvider.stop();
         main.removeCallbacks(keyTypeDump);
+        main.removeCallbacks(fnWatchdog);
         if (btMusic != null) {
             try {
                 btMusic.unregister();
@@ -1310,7 +1482,8 @@ public final class DataHub {
                 fl().log("TL", "灯态 status=" + tl.status
                         + (tl.status == 1 ? "(红)" : tl.status == 4 ? "(绿)" : "(无)")
                         + " red=" + redLeft + " greenLast=" + greenLast
-                        + " dir=" + dir + " waitRound=" + waitRound);
+                        + " dir=" + dir + " waitRound=" + waitRound
+                        + " 剩余=" + tl.leftNow());
             }
         }
         /* v1.9.29：只有灯态真正变化才通知；倒计时由 1 秒 tick 刷新可见页。 */
@@ -1326,8 +1499,53 @@ public final class DataHub {
             tl.dir = 0;
             tl.updatedMs = 0;
             tl.clearedAt = SystemClock.elapsedRealtime();
+            tl.multi = null;
+            tl.multiAt = 0;
+            tl.multiClearedAt = tl.clearedAt;
             tlPrevStatus = -99;
         }
+    }
+
+    /**
+     * v1.0.26：写入多方向灯态快照（整批替换）。空数组/null 表示这一帧明确没有灯
+     * （定制高德 clearLights / 空 lights 数组），立即清空。
+     */
+    public void updateTrafficLightMulti(MultiLight[] lights) {
+        boolean notify = true;
+        synchronized (tl) {
+            long now = SystemClock.elapsedRealtime();
+            if (lights == null || lights.length == 0) {
+                boolean had = tl.multi != null && tl.multi.length > 0;
+                tl.multi = null;
+                tl.multiAt = 0;
+                tl.multiClearedAt = now;
+                notify = had;
+                if (had) fl().log("TL", "多方向灯态清空");
+            } else {
+                tl.multi = lights;
+                tl.multiAt = now;
+                tl.multiClearedAt = 0;
+                if (due(fullTlAt, 1000)) {
+                    fullTlAt = now;
+                    StringBuilder sb = new StringBuilder();
+                    for (MultiLight l : lights) {
+                        if (sb.length() > 0) sb.append(' ');
+                        sb.append(l.direction == TrafficSignal.LEFT ? "左"
+                                : l.direction == TrafficSignal.STRAIGHT ? "直"
+                                : l.direction == TrafficSignal.RIGHT ? "右" : "?")
+                                .append(l.status == 1 ? "红" : "绿")
+                                .append('=').append(l.baseSec);
+                    }
+                    fl().log("TL", "多方向灯态 " + sb);
+                }
+            }
+        }
+        if (notify) notifyNav();
+    }
+
+    /** v1.0.26：只清多方向快照（保留单灯状态，供 60073 单灯帧继续使用）。 */
+    public void clearTrafficLightMulti() {
+        updateTrafficLightMulti(null);
     }
 
     // ---- v3.3.3: 13011 TMC (route-ahead traffic) --------------------------
@@ -1470,9 +1688,12 @@ public final class DataHub {
             }
         }
         // passing into a new road invalidates the old intersection's light
+        // v1.0.24: unless a fresh 60073 frame just landed (that IS the next/current light).
         if (roadChanged) {
-            clearTrafficLight();
-            fl().log("NAV", "进入新路段 " + n(curRoad) + " → 清除上一路口红绿灯");
+            if (!tlJustUpdated()) {
+                clearTrafficLight();
+                fl().log("NAV", "进入新路段 " + n(curRoad) + " → 清除上一路口红绿灯");
+            }
         }
         // v3.4.2: crossing straight through lights on the SAME road never
         // changes the road name, so the old light used to linger. When the
@@ -1480,9 +1701,11 @@ public final class DataHub {
         // the previous light is behind us - clear it. Clearing on a false
         // positive is harmless: the next valid frame lights it up again.
         if (segDis > prevSeg + 50 && prevSeg >= 0) {
-            clearTrafficLight();
-            fl().log("NAV", "引导距离跳增 " + prevSeg + "m → " + segDis
-                    + "m（已过路口）→ 清除红绿灯");
+            if (!tlJustUpdated()) {
+                clearTrafficLight();
+                fl().log("NAV", "引导距离跳增 " + prevSeg + "m → " + segDis
+                        + "m（已过路口）→ 清除红绿灯");
+            }
         }
         notifyNav();
     }
@@ -1621,15 +1844,20 @@ public final class DataHub {
         long age = SystemClock.elapsedRealtime() - l[0].updatedMs;
         if (navigating) {
             if (age > 300000) return false;
-            String next = guide.nextRoad;
-            if (laneNextRoad != null && laneNextRoad.length() > 0
-                    && next != null && next.length() > 0
-                    && !laneNextRoad.equals(next)) {
+            String next = guide.nextRoad == null ? "" : guide.nextRoad.trim();
+            String snap = laneNextRoad == null ? "" : laneNextRoad.trim();
+            /* v1.0.25: 只在两条路名确实是不同路段时判定过期；容忍方向后缀/空白差异，
+             * 否则 10001 每刷新一次 nextRoad 轻微改写就会把 2~3 帧/分钟的 13012 帧判旧，
+             * 车道条长时间不显示。 */
+            if (snap.length() > 0 && next.length() > 0
+                    && !snap.equals(next) && !snap.contains(next) && !next.contains(snap)) {
                 return false;
             }
             return true;
         }
-        return age < 120000;
+        /* v1.0.35：巡航态 13012 稀疏且常夹 drive_way_enabled=false 帧，
+         * 120s 会让车道条周期性闪没；与巡航停车阈值对齐提到 180s。 */
+        return age < 180000;
     }
 
     /* ------------------------------------------------------------------
@@ -1642,7 +1870,7 @@ public final class DataHub {
 
     public static final int NAV_IDLE = 0, NAV_ROUTE = 1, NAV_CRUISE = 2;
 
-    /** 导航 / 巡航 / 空闲——三主页共用的状态判定（原先在 NavCard、MinimNavCard 各写一份）。 */
+    /** 导航 / 巡航 / 空闲——主页共用的状态判定（原先分散在导航卡与巡航区各写一份）。 */
     public int navState() {
         Guide g = guide;
         if (g.fresh() && (g.icon > 0 || g.routeRemainDis > 0)) return NAV_ROUTE;
@@ -1692,8 +1920,37 @@ public final class DataHub {
         TrafficLight t = tl;
         long now = SystemClock.elapsedRealtime();
         boolean cooling = t.clearedAt > 0 && now - t.clearedAt < TL_COOLDOWN_MS;
-        return t.fresh() && t.leftNow() > 0 && !cooling
-                && (t.status == 1 || t.status == 4);
+        if (!t.fresh() || cooling || (t.status != 1 && t.status != 4)) return false;
+        if (t.leftNow() > 0) return true;
+        /* v1.0.24: a frame that carries the colour but no seconds (redLeft/greenLast
+         * both 0) used to be dropped whole; show it as colour-only ("—") for 3 s.
+         * A phase whose countdown really ran out still hides as before. */
+        return t.phaseBase() <= 0 && now - t.updatedMs < 3000;
+    }
+
+    /**
+     * v1.0.47：刚到达的灯帧不被路段切换清掉。窗口 1.5→3 秒，
+     * 巡航态 60021 路名每 15 秒变化一次，避免切换瞬间吞掉刚收到的灯。
+     */
+    private boolean tlJustUpdated() {
+        synchronized (tl) {
+            long now = SystemClock.elapsedRealtime();
+            return (tl.updatedMs > 0 && now - tl.updatedMs < 3000)
+                    || (tl.multiAt > 0 && now - tl.multiAt < 3000);
+        }
+    }
+
+    /**
+     * v1.0.26：多方向灯态是否有效（10 秒新鲜度 + 1 秒清空冷却）。
+     * 每盏灯的秒数由 TrafficSignalStrip 按 multiAt 外推，归零的灯不再显示。
+     */
+    public boolean tlMultiVisible() {
+        MultiLight[] m = tl.multi;
+        if (m == null || m.length == 0 || tl.multiAt <= 0) return false;
+        long now = SystemClock.elapsedRealtime();
+        if (now - tl.multiAt >= 10000) return false;
+        if (tl.multiClearedAt > 0 && now - tl.multiClearedAt < TL_COOLDOWN_MS) return false;
+        return true;
     }
 
     /** v2.1.7：灯灭后的冷却，只够压掉亚秒级翻回。见 {@link #tlVisible()} 的统计。 */
@@ -1771,20 +2028,8 @@ public final class DataHub {
         notifyCar();
     }
 
-    public VehicleProvider vehicle() {
-        return vehicleProvider;
-    }
-
     public ConnectivityProvider connectivity() {
         return connectivity;
-    }
-
-    public AirProvider air() {
-        return airProvider;
-    }
-
-    public DiagnoseProvider diagnose() {
-        return diagnoseProvider;
     }
 
     public WeatherProvider weather() {
@@ -1793,17 +2038,6 @@ public final class DataHub {
 
     public Prefs prefs() {
         return prefs;
-    }
-
-    public interface AirListener { void onAir(); }
-
-    private final CopyOnWriteArrayList<AirListener> airLs = new CopyOnWriteArrayList<AirListener>();
-
-    public void addAirListener(AirListener l) { if (l != null) airLs.addIfAbsent(l); }
-    public void removeAirListener(AirListener l) { airLs.remove(l); }
-
-    public void notifyAirPublic() {
-        main.post(new Runnable() { public void run() { for (AirListener l : airLs) try { l.onAir(); } catch (Throwable ignored) { } } });
     }
 
     // ---------------------------------------------------------------- weather
@@ -1834,56 +2068,8 @@ public final class DataHub {
         fl().log(tag, msg);
     }
 
-    // ---- v3.3.2: lights drive day/night ----------------------------------
-
-    private boolean lightNightKnown;
-    private boolean lightNight;
-    /* v2.1.0：灯光→昼夜改为**立即生效**。
-     * 原来的 2.4 秒去抖是为了压掉 2026-10-16 那次 lights=1 只持续 2 秒的抖动，
-     * 但用户 2026-10-20 明确要求“切换灯光后桌面立即跟随”，去抖会让人感觉慢半拍。
-     * 抖动问题改由 UI 侧“手动覆盖让位”处理（见 HomeActivity.onThemeChanged）。 */
-
-    /**
-     * Called whenever a light channel reports a change.
-     *
-     * The car derives its own day/night index from the ILL light byte (MCU 65H
-     * -> onDayNightAutoStateResponse), so "headlights on" has to mean night
-     * here too. Previously nothing connected the two, which is why turning the
-     * headlights on did nothing to the UI.
-     *
-     * Only drives the theme when the light value actually changes, so a manual
-     * day/night toggle is not fought over by a constant light reading.
-     */
-    public void onLightChanged() {
-        DataHub.Car c = car;
-        int rawLights;
-        boolean have, night, beam, rear, fog;
-        synchronized (c) {
-            rawLights = c.lights;
-            beam = c.beamLight;
-            rear = c.rearLight;
-            fog = c.frontFog;
-            boolean haveDiag = rawLights >= 0;
-            have = haveDiag || c.illKnown;
-            night = haveDiag ? (rawLights != 0) : (beam || rear || fog);
-        }
-        if (!have) return;
-        // v1.7.7：场景助手「夜间自动」关掉时，灯光不再驱动主题（只按时段切）。
-        // 放在这里而不是 UI 层：这是唯一一处灯光→主题的驱动点。
-        if (!prefs.getScenario(ScenarioEngine.SCN_NIGHT)) return;
-        if (lightNightKnown && lightNight == night) return;
-        lightNightKnown = true;
-        lightNight = night;
-        fl().log("DN", "灯光联动 → " + (night ? "夜间" : "白天")
-                + "（立即生效，诊断lights=" + rawLights + " 大灯=" + beam
-                + " 后灯=" + rear + " 前雾=" + fog + "）");
-        io.github.ybshayu.ns.ThemeState.setNight(lightNight);
-    }
-
-    /** v3.3.2: lights are authoritative once the car actually delivers them. */
-    public boolean lightThemeActive() {
-        return lightNightKnown;
-    }
+    /* v1.0.35：车辆 ILL 广播通道已随 B 档清理移除，昼夜主题由
+     * HomeActivity.applyTheme() 按车灯诊断字节（若可用）/ 时段自动切换。 */
 
     // ---- v2.5.0 full-rate capture (1 Hz per channel, reusable forever) ----
     private long fullGuideAt, fullTlAt, fullLaneAt;

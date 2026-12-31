@@ -35,15 +35,47 @@ public class KeepAliveService extends Service {
         } catch (Throwable ignored) {
         }
         try {
-            Notification.Builder b = new Notification.Builder(this)
-                    .setSmallIcon(android.R.drawable.ic_menu_compass)
-                    .setContentTitle("NiSA桌面运行中")
-                    .setContentText("保持桌面随时可用")
-                    .setPriority(Notification.PRIORITY_MIN)
-                    .setOngoing(true);
-            startForeground(1, b.build());
+            Notification.Builder b = notificationBuilder();
+            if (b != null) {
+                b.setSmallIcon(android.R.drawable.ic_menu_compass)
+                        .setContentTitle("NiSA桌面运行中")
+                        .setContentText("保持桌面随时可用")
+                        .setPriority(Notification.PRIORITY_MIN)
+                        .setOngoing(true);
+                startForeground(1, b.build());
+            }
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * v1.0.17：Android 8.0+（真机为 8.1 / API 27）要求每条通知归属于 NotificationChannel，
+     * 否则前台服务通知可能不显示或被 ROM 抛 IllegalArgumentException。
+     * 编译基准仍是 android-4.4.2，故用反射创建渠道与 Builder(Context, channelId)。
+     */
+    @android.annotation.TargetApi(26)
+    private Notification.Builder notificationBuilder() {
+        Notification.Builder b = null;
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            try {
+                final String id = "nisa_keepalive";
+                Class<?> nc = Class.forName("android.app.NotificationChannel");
+                Object channel = nc.getConstructor(String.class, CharSequence.class, int.class)
+                        .newInstance(id, "桌面保活", 1);   // IMPORTANCE_MIN = 1
+                Object nm = getSystemService("notification");
+                if (nm != null) {
+                    nm.getClass().getMethod("createNotificationChannel", nc)
+                            .invoke(nm, channel);
+                }
+                b = (Notification.Builder) Notification.Builder.class
+                        .getConstructor(android.content.Context.class, String.class)
+                        .newInstance(this, id);
+            } catch (Throwable ignored) {
+                b = null;
+            }
+        }
+        if (b == null) b = new Notification.Builder(this);
+        return b;
     }
 
     @Override

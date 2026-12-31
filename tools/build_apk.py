@@ -82,9 +82,8 @@ def main():
         assets = source / "assets"
         if assets.exists():
             for asset in assets.rglob("*"):
-                if asset.is_file() and asset.name != "changelog.txt":
+                if asset.is_file():
                     apk.write(asset, "assets/" + str(asset.relative_to(assets)))
-        apk.writestr("assets/changelog.txt", (project / "CHANGELOG.md").read_text())
     aligned = work / "aligned.apk"
     run([options.build_tools / "zipalign", "-f", "4", unsigned, aligned])
     key = project / "launcher/keystore/debug.keystore"

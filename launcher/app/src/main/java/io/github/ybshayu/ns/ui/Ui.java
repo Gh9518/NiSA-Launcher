@@ -93,6 +93,16 @@ public final class Ui {
     public static GradientDrawable glass(float radius, int fill, int strokeColor) {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.RECTANGLE);
+        /* v1.0.32：开启抗锯齿。ScalingRoot 以 1.5× 缩放整棵树时，
+         * 未开抗锯齿的 GradientDrawable 描边+圆角会被放大成折线/斜切角，
+         * 真机看起来像「倒角而不是圆角」。该方法为高版本 API，反射调用以保持
+         * android-4.4.2 编译基准。 */
+        try {
+            java.lang.reflect.Method m = GradientDrawable.class.getMethod(
+                    "setAntiAlias", boolean.class);
+            m.invoke(d, Boolean.TRUE);
+        } catch (Throwable ignored) {
+        }
         d.setCornerRadius(radius);
         d.setColor(fill);
         if (strokeColor != 0) d.setStroke(1, strokeColor);
@@ -216,6 +226,8 @@ public final class Ui {
 
     /** 玻璃卡片的标记 tag：换卡片底色时靠它找回所有卡片。 */
     public static final int TAG_CARD = "nisa.card".hashCode();
+    /** v1.0.27：卡片自定义圆角（android-4.4.2 的 GradientDrawable 没有 getCornerRadius）。 */
+    private static final int TAG_CARD_R = "nisa.card.r".hashCode();
 
     /**
      * 递归把颜色为 from 的文字改成 to。
@@ -242,7 +254,12 @@ public final class Ui {
         if (root == null) return;
         Object tag = root.getTag();
         if (tag instanceof Integer && (Integer) tag == TAG_CARD) {
-            root.setBackground(glass(Palette.CARD_R, fill, stroke));
+            /* v1.0.27：保留卡片自己的圆角。原来统一改成 CARD_R(22)，
+             * 把 14 内边距的快捷卡外框变成大圆角，弧线切进格子蒙版。 */
+            float r = Palette.CARD_R;
+            Object custom = root.getTag(TAG_CARD_R);
+            if (custom instanceof Float) r = ((Float) custom).floatValue();
+            root.setBackground(glass(r, fill, stroke));
         }
         if (root instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) root;
@@ -256,5 +273,12 @@ public final class Ui {
     public static GradientDrawable cardTagged(View v) {
         v.setTag(TAG_CARD);
         return card();
+    }
+
+    /** v1.0.27：自定义圆角的卡片底，换色时保留该圆角。 */
+    public static GradientDrawable cardTagged(View v, float radius) {
+        v.setTag(TAG_CARD);
+        v.setTag(TAG_CARD_R, Float.valueOf(radius));
+        return glass(radius, Palette.card(), Palette.CARD_BD);
     }
 }
